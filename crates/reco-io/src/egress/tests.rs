@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_next::{self as ffmpeg, Packet, Rational, Rescale, codec, format};
 
+use super::ffmpeg_adapter::MediaPacer;
 use super::rtmp::{NetworkSink, SilentAudio, validate_rtmp_tee};
 use super::{
-    EgressError, EgressOptions, FinishDeadline, LiveEgress, LocalMuxer, OwnedPacket,
-    OwnedParameters, PacketSink, PacketTee, StreamStatus,
+    EgressControl, EgressError, EgressOptions, FfmpegPacket, LiveEgress, LocalMuxer, OwnedPacket,
+    OwnedParameters, PacketSink, PacketTee, StreamStatus, WriteContext,
 };
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor};
 use crate::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
@@ -36,7 +37,7 @@ struct MockControl {
     received: Mutex<Vec<RecordedPacket>>,
     connect_count: AtomicUsize,
     flush_count: AtomicUsize,
-    finished_end_us: Mutex<Option<i64>>,
+    finish_count: AtomicUsize,
 }
 
 impl MockControl {
@@ -85,7 +86,9 @@ impl MockSink {
 }
 
 impl PacketSink for MockSink {
-    fn connect(&mut self) -> Result<(), EgressError> {
+    type Packet = FfmpegPacket;
+
+    fn connect(&mut self, _control: &EgressControl) -> Result<(), EgressError> {
         self.ctrl.connect_count.fetch_add(1, Ordering::AcqRel);
         if let Some(outcome) = self.ctrl.connect_outcomes.lock().unwrap().pop_front() {
             return outcome;
@@ -93,47 +96,61 @@ impl PacketSink for MockSink {
         Ok(())
     }
 
-    fn write_video(
+    fn write(
         &mut self,
-        packet: &mut Packet,
-        _src_tb: Rational,
-        pts_us: i64,
-        _duration_us: i64,
+        packet: Self::Packet,
+        _ctx: WriteContext,
+        _control: &EgressControl,
     ) -> Result<(), EgressError> {
         self.maybe_pause();
         if let Some(err) = self.ctrl.write_failures.lock().unwrap().pop_front() {
             return Err(err);
         }
-        self.ctrl.received.lock().unwrap().push(RecordedPacket {
-            is_audio: false,
-            is_key: packet.is_key(),
-            pts_us,
-        });
-        Ok(())
-    }
-
-    fn write_audio(&mut self, packet: &mut Packet, _src_tb: Rational) -> Result<(), EgressError> {
-        self.maybe_pause();
-        if let Some(err) = self.ctrl.write_failures.lock().unwrap().pop_front() {
-            return Err(err);
+        match packet {
+            FfmpegPacket::Video { packet, pts_us, .. } => {
+                self.ctrl.received.lock().unwrap().push(RecordedPacket {
+                    is_audio: false,
+                    is_key: packet.as_packet().is_key(),
+                    pts_us,
+                });
+            }
+            FfmpegPacket::Audio { packet, .. } => {
+                self.ctrl.received.lock().unwrap().push(RecordedPacket {
+                    is_audio: true,
+                    is_key: false,
+                    pts_us: packet.as_packet().pts().unwrap_or(0),
+                });
+            }
         }
-        self.ctrl.received.lock().unwrap().push(RecordedPacket {
-            is_audio: true,
-            is_key: false,
-            pts_us: packet.pts().unwrap_or(0),
-        });
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), EgressError> {
+    fn flush(&mut self, _control: &EgressControl) -> Result<(), EgressError> {
         self.ctrl.flush_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
-    fn finish(&mut self, video_end_us: i64) -> Result<(), EgressError> {
-        *self.ctrl.finished_end_us.lock().unwrap() = Some(video_end_us);
+    fn finish(&mut self, _control: &EgressControl) -> Result<(), EgressError> {
+        self.ctrl.finish_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
+}
+
+fn push_video(
+    live: &LiveEgress<FfmpegPacket>,
+    packet: OwnedPacket,
+    src_tb: Rational,
+    is_key: bool,
+    pts_us: i64,
+    duration_us: i64,
+) -> bool {
+    let (pkt, meta) = FfmpegPacket::video(packet, src_tb, is_key, pts_us, duration_us);
+    live.try_push(pkt, meta)
+}
+
+fn push_audio(live: &LiveEgress<FfmpegPacket>, packet: OwnedPacket, src_tb: Rational) -> bool {
+    let (pkt, meta) = FfmpegPacket::audio(packet, src_tb, false);
+    live.try_push(pkt, meta)
 }
 
 fn synthetic_packet(pts_us: i64, key: bool) -> OwnedPacket {
@@ -144,7 +161,7 @@ fn synthetic_packet(pts_us: i64, key: bool) -> OwnedPacket {
     if key {
         pkt.set_flags(ffmpeg::packet::Flags::KEY);
     }
-    OwnedPacket(pkt)
+    OwnedPacket::new(pkt)
 }
 
 fn wait_for_status(
@@ -196,13 +213,13 @@ fn encode_h264_packets(count: usize, gop: u32) -> (OwnedParameters, Vec<OwnedPac
         enc.send_frame(&frame).unwrap();
         let mut pkt = Packet::empty();
         while enc.receive_packet(&mut pkt).is_ok() {
-            packets.push(OwnedPacket(pkt.clone()));
+            packets.push(OwnedPacket::new(pkt.clone()));
         }
     }
     enc.send_eof().unwrap();
     let mut pkt = Packet::empty();
     while enc.receive_packet(&mut pkt).is_ok() {
-        packets.push(OwnedPacket(pkt.clone()));
+        packets.push(OwnedPacket::new(pkt.clone()));
     }
     (params, packets)
 }
@@ -228,33 +245,42 @@ fn local_master_never_blocks_or_fails_when_remote_is_stalled_or_broken() {
     )
     .unwrap();
     let (sink, ctrl) = MockSink::new();
-    ctrl.pause();
     let live = LiveEgress::spawn(
         sink,
         EgressOptions {
-            queue_capacity: 4,
+            max_queue_packets: 4,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let monitor = live.monitor();
-    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
 
-    let mut tee = PacketTee::new(local, live);
-    let start = Instant::now();
-    for pkt in &encoded {
-        let mut copy = pkt.0.clone();
+    let mut tee = PacketTee::new(local, live, true, false, AudioMuteControl::default());
+    // Deliver packet 0 so the stream honestly transitions Connecting -> Live, then stall remote.
+    {
+        let mut copy = encoded[0].as_packet().clone();
         let pts = copy.pts().unwrap_or(0);
         tee.write_video(&mut copy, Rational(1, 1_000_000), pts, 33_333)
             .unwrap();
     }
-    // Writing all 60 packets synchronously to local master while remote is completely blocked must be instant.
+    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
+    ctrl.pause();
+
+    let start = Instant::now();
+    for pkt in &encoded[1..] {
+        let mut copy = pkt.as_packet().clone();
+        let pts = copy.pts().unwrap_or(0);
+        tee.write_video(&mut copy, Rational(1, 1_000_000), pts, 33_333)
+            .unwrap();
+    }
+    // Writing all remaining packets synchronously to local master while remote is blocked must be instant.
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(monitor.dropped_packets() > 0);
     assert!(matches!(monitor.status(), StreamStatus::Degraded { .. }));
 
     // Unblock remote so finish drains cleanly.
     ctrl.resume();
-    tee.finish(60 * 33_333).unwrap();
+    tee.finish().unwrap();
     assert_eq!(monitor.status(), StreamStatus::Finished);
 
     // Local master MP4 must have all 60 frames intact.
@@ -287,20 +313,21 @@ fn local_master_never_blocks_or_fails_when_remote_is_stalled_or_broken() {
     let live = LiveEgress::spawn(
         sink,
         EgressOptions {
-            queue_capacity: 4,
-            max_reconnect_attempts: 0,
+            max_queue_packets: 4,
+            max_reconnect_attempts: Some(0),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let monitor = live.monitor();
-    let mut tee = PacketTee::new(local, live);
+    let mut tee = PacketTee::new(local, live, true, false, AudioMuteControl::default());
     for pkt in &encoded {
-        let mut copy = pkt.0.clone();
+        let mut copy = pkt.as_packet().clone();
         let pts = copy.pts().unwrap_or(0);
         tee.write_video(&mut copy, Rational(1, 1_000_000), pts, 33_333)
             .unwrap();
     }
-    tee.finish(60 * 33_333).unwrap();
+    tee.finish().unwrap();
     assert!(matches!(monitor.status(), StreamStatus::Failed(_)));
 
     let mut dec = crate::ffmpeg::decoder::VideoDecoder::open_software(&broken_path).unwrap();
@@ -317,27 +344,40 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
     let mut live = LiveEgress::spawn(
         sink,
         EgressOptions {
-            queue_capacity: 3,
+            max_queue_packets: 3,
+            max_queue_age: None,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let monitor = live.monitor();
-    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
 
-    // Pause sink and trigger pause gate with packet 0 (keyframe).
-    ctrl.pause();
-    assert!(live.try_push_video(
+    // Deliver initial packet 0 (keyframe) to enter Live, then pause on packet 1 (keyframe).
+    assert!(push_video(
+        &live,
         synthetic_packet(0, true),
         Rational(1, 1_000_000),
         true,
         0,
         33_333
     ));
+    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
+
+    ctrl.pause();
+    assert!(push_video(
+        &live,
+        synthetic_packet(50, true),
+        Rational(1, 1_000_000),
+        true,
+        50,
+        33_333
+    ));
     ctrl.wait_until_paused();
 
     // Fill all 3 queue slots (frames 1, 2, 3), then overflow with 4, 5, audio, and 6.
     for i in 1..=3 {
-        assert!(live.try_push_video(
+        assert!(push_video(
+            &live,
             synthetic_packet(i * 100, false),
             Rational(1, 1_000_000),
             false,
@@ -345,15 +385,21 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
             33_333
         ));
     }
-    assert!(!live.try_push_video(
+    assert!(!push_video(
+        &live,
         synthetic_packet(400, false),
         Rational(1, 1_000_000),
         false,
         400,
         33_333
     ));
-    assert!(!live.try_push_audio(synthetic_packet(450, false), Rational(1, 1_000_000)));
-    assert!(!live.try_push_video(
+    assert!(!push_audio(
+        &live,
+        synthetic_packet(450, false),
+        Rational(1, 1_000_000)
+    ));
+    assert!(!push_video(
+        &live,
         synthetic_packet(500, false),
         Rational(1, 1_000_000),
         false,
@@ -365,33 +411,40 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
         StreamStatus::Degraded { dropped_packets: 3 }
     ));
 
-    // Unblock sink so queue drains completely (frames 0..=3 received).
+    // Unblock sink so queue drains completely (frames 0, 50, 100, 200, 300 received).
     ctrl.resume();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while ctrl.received_snapshot().len() < 4 {
+    while ctrl.received_snapshot().len() < 5 {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
 
     // Even with an empty queue, non-keyframe frame 6 and audio MUST still be dropped until a keyframe arrives.
-    assert!(!live.try_push_video(
+    assert!(!push_video(
+        &live,
         synthetic_packet(600, false),
         Rational(1, 1_000_000),
         false,
         600,
         33_333
     ));
-    assert!(!live.try_push_audio(synthetic_packet(650, false), Rational(1, 1_000_000)));
+    assert!(!push_audio(
+        &live,
+        synthetic_packet(650, false),
+        Rational(1, 1_000_000)
+    ));
 
     // Keyframe 7 clears recovery state and resumes normal delivery (7, 8).
-    assert!(live.try_push_video(
+    assert!(push_video(
+        &live,
         synthetic_packet(700, true),
         Rational(1, 1_000_000),
         true,
         700,
         33_333
     ));
-    assert!(live.try_push_video(
+    assert!(push_video(
+        &live,
         synthetic_packet(800, false),
         Rational(1, 1_000_000),
         false,
@@ -400,9 +453,9 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
     ));
     wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
     live.request_flush();
-    assert_eq!(live.finish(900), StreamStatus::Finished);
+    assert_eq!(live.finish(), StreamStatus::Finished);
     assert!(ctrl.flush_count.load(Ordering::Acquire) >= 1);
-    assert_eq!(*ctrl.finished_end_us.lock().unwrap(), Some(900));
+    assert_eq!(ctrl.finish_count.load(Ordering::Acquire), 1);
     assert_eq!(monitor.dropped_packets(), 5);
 
     let received = ctrl.received_snapshot();
@@ -411,6 +464,7 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
         pts,
         vec![
             (0, true),
+            (50, true),
             (100, false),
             (200, false),
             (300, false),
@@ -424,54 +478,74 @@ fn overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe() {
 fn monitor_transitions_across_reconnect_and_cancellation() {
     // 1. Mid-stream write error triggers Reconnecting -> keyframe alignment -> Live -> Finished.
     let (sink, ctrl) = MockSink::new();
-    ctrl.write_failures
-        .lock()
-        .unwrap()
-        .push_back(EgressError::Transport("broken pipe".into()));
     let mut live = LiveEgress::spawn(
         sink,
         EgressOptions {
-            queue_capacity: 8,
-            max_reconnect_attempts: 2,
-            reconnect_backoff: Duration::from_millis(10),
+            max_queue_packets: 8,
+            max_queue_age: None,
+            max_reconnect_attempts: Some(2),
+            initial_reconnect_backoff: Duration::from_millis(10),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let monitor = live.monitor();
-    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
 
-    // Packet 0 triggers write error -> worker reconnects; packet 1 (non-key) must be skipped, packet 2 (key) delivered.
-    live.try_push_video(
+    // Deliver initial packet to enter Live, then inject failure on the next write.
+    assert!(push_video(
+        &live,
         synthetic_packet(0, true),
         Rational(1, 1_000_000),
         true,
         0,
+        33_333
+    ));
+    wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
+
+    ctrl.write_failures
+        .lock()
+        .unwrap()
+        .push_back(EgressError::Transport("broken pipe".into()));
+    ctrl.pause();
+    // Packet 50 enters paused write and will fail -> triggers reconnect; packet 100 (non-key)
+    // must be skipped, packet 200 (key) and 300 (P) delivered after reconnect.
+    push_video(
+        &live,
+        synthetic_packet(50, true),
+        Rational(1, 1_000_000),
+        true,
+        50,
         33_333,
     );
-    live.try_push_video(
+    ctrl.wait_until_paused();
+    push_video(
+        &live,
         synthetic_packet(100, false),
         Rational(1, 1_000_000),
         false,
         100,
         33_333,
     );
-    live.try_push_video(
+    push_video(
+        &live,
         synthetic_packet(200, true),
         Rational(1, 1_000_000),
         true,
         200,
         33_333,
     );
-    live.try_push_video(
+    push_video(
+        &live,
         synthetic_packet(300, false),
         Rational(1, 1_000_000),
         false,
         300,
         33_333,
     );
+    ctrl.resume();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while ctrl.received_snapshot().len() < 2 {
+    while ctrl.received_snapshot().len() < 3 {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for post-reconnect packets; status={:?}",
@@ -480,7 +554,7 @@ fn monitor_transitions_across_reconnect_and_cancellation() {
         std::thread::sleep(Duration::from_millis(2));
     }
     wait_for_status(&monitor, |s| matches!(s, StreamStatus::Live));
-    assert_eq!(live.finish(400), StreamStatus::Finished);
+    assert_eq!(live.finish(), StreamStatus::Finished);
     assert_eq!(ctrl.connect_count.load(Ordering::Acquire), 2);
     assert_eq!(monitor.dropped_packets(), 1);
     let received: Vec<_> = ctrl
@@ -488,7 +562,7 @@ fn monitor_transitions_across_reconnect_and_cancellation() {
         .into_iter()
         .map(|p| (p.pts_us, p.is_key))
         .collect();
-    assert_eq!(received, vec![(200, true), (300, false)]);
+    assert_eq!(received, vec![(0, true), (200, true), (300, false)]);
 
     // 2. Caller cancellation interrupts reconnect backoff immediately and reports Cancelled.
     let (sink, ctrl) = MockSink::new();
@@ -500,12 +574,13 @@ fn monitor_transitions_across_reconnect_and_cancellation() {
     let mut live = LiveEgress::spawn(
         sink,
         EgressOptions {
-            max_reconnect_attempts: 5,
-            reconnect_backoff: Duration::from_secs(5),
+            max_reconnect_attempts: Some(5),
+            initial_reconnect_backoff: Duration::from_secs(5),
             interrupted: Some(flag.clone()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let monitor = live.monitor();
     wait_for_status(&monitor, |s| {
         matches!(s, StreamStatus::Reconnecting { attempt: 1, .. })
@@ -513,7 +588,7 @@ fn monitor_transitions_across_reconnect_and_cancellation() {
     let start = Instant::now();
     flag.store(true, Ordering::Relaxed);
     wait_for_status(&monitor, |s| matches!(s, StreamStatus::Cancelled));
-    assert_eq!(live.finish(0), StreamStatus::Cancelled);
+    assert_eq!(live.finish(), StreamStatus::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
@@ -549,8 +624,6 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         None,
     )
     .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let finish_deadline = FinishDeadline::new();
     let flv_sink = NetworkSink::new(
         tee_flv.to_string_lossy().into_owned(),
         ContainerPolicy::for_container(Container::Flv),
@@ -561,27 +634,26 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         None,
         true,
         AudioMuteControl::default(),
-        Duration::from_secs(5),
-        None,
-        stop.clone(),
-        finish_deadline.clone(),
     );
-    let live = LiveEgress::spawn_with_control(
+    let live = LiveEgress::spawn(
         flv_sink,
-        EgressOptions::default(),
-        false,
-        stop,
-        finish_deadline,
-    );
+        EgressOptions {
+            require_initial_keyframe: false,
+            network_timeout: Duration::from_secs(5),
+            finish_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let monitor = live.monitor();
-    let mut tee = PacketTee::new(local, live);
+    let mut tee = PacketTee::new(local, live, true, false, AudioMuteControl::default());
     for pkt in &encoded {
-        let mut copy = pkt.0.clone();
+        let mut copy = pkt.as_packet().clone();
         let pts = copy.pts().unwrap_or(0);
         tee.write_video(&mut copy, Rational(1, 1_000_000), pts, 33_333)
             .unwrap();
     }
-    tee.finish(30 * 33_333).unwrap();
+    tee.finish().unwrap();
     assert_eq!(monitor.status(), StreamStatus::Finished);
 
     // Inspect FLV: contains both 30 video packets and synthesized AAC audio packets covering ~1s.
@@ -707,8 +779,6 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         None,
     )
     .unwrap();
-    let stop_copy = Arc::new(AtomicBool::new(false));
-    let finish_copy = FinishDeadline::new();
     let flv_copy = NetworkSink::new(
         copy_flv.to_string_lossy().into_owned(),
         ContainerPolicy::for_container(Container::Flv),
@@ -719,24 +789,29 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         Some((OwnedParameters::copy_from(&aac_params), Rational(1, 44_100))),
         false,
         AudioMuteControl::default(),
-        Duration::from_secs(5),
-        None,
-        stop_copy.clone(),
-        finish_copy.clone(),
     );
-    let live_copy = LiveEgress::spawn_with_control(
+    let live_copy = LiveEgress::spawn(
         flv_copy,
-        EgressOptions::default(),
-        false,
-        stop_copy,
-        finish_copy,
-    );
+        EgressOptions {
+            require_initial_keyframe: false,
+            network_timeout: Duration::from_secs(5),
+            finish_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mon_copy = live_copy.monitor();
-    let mut tee_copy = PacketTee::new(local_copy, live_copy);
+    let mut tee_copy = PacketTee::new(
+        local_copy,
+        live_copy,
+        true,
+        false,
+        AudioMuteControl::default(),
+    );
     let mut a_cursor = 0usize;
     let a_tb = Rational(1, 44_100);
     for pkt in encoded.iter().take(10) {
-        let mut copy = pkt.0.clone();
+        let mut copy = pkt.as_packet().clone();
         let pts = copy.pts().unwrap_or(0);
         while a_cursor < aac_packets.len() {
             let a_us = aac_packets[a_cursor]
@@ -759,7 +834,7 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         let mut copy = pkt.clone();
         tee_copy.write_audio(&mut copy, a_tb).unwrap();
     }
-    tee_copy.finish(10 * 33_333).unwrap();
+    tee_copy.finish().unwrap();
     assert_eq!(mon_copy.status(), StreamStatus::Finished);
 
     let read_audio_payloads = |path: &Path| -> Vec<Vec<u8>> {
@@ -842,17 +917,11 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
         )
         .unwrap();
         let ctrl = Arc::new(MockControl::default());
-        let live = LiveEgress::spawn(
-            MockSink { ctrl },
-            EgressOptions {
-                pace_media: true,
-                ..Default::default()
-            },
-        );
-        let mut tee = PacketTee::new(local, live);
+        let live = LiveEgress::spawn(MockSink { ctrl }, EgressOptions::default()).unwrap();
+        let mut tee = PacketTee::new(local, live, true, true, AudioMuteControl::default());
         let t0 = Instant::now();
         for (i, pkt) in encoded.iter().take(4).enumerate() {
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             let pts_us = (i as i64) * 33_333;
             copy.set_pts(Some(pts_us));
             copy.set_dts(Some(pts_us));
@@ -864,46 +933,46 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             "4 frames at 30fps must pace at media speed, elapsed {:?}",
             t0.elapsed()
         );
-        tee.finish(4 * 33_333).unwrap();
+        tee.finish().unwrap();
     }
 
     // 2. Bounded drain timeout stops finish() against a trickle sink instead of waiting for every queued packet.
     {
         struct TrickleSink;
         impl PacketSink for TrickleSink {
-            fn connect(&mut self) -> Result<(), EgressError> {
+            type Packet = FfmpegPacket;
+            fn connect(&mut self, _: &EgressControl) -> Result<(), EgressError> {
                 Ok(())
             }
-            fn write_video(
+            fn write(
                 &mut self,
-                _: &mut Packet,
-                _: Rational,
-                _: i64,
-                _: i64,
+                _: Self::Packet,
+                _: WriteContext,
+                _: &EgressControl,
             ) -> Result<(), EgressError> {
                 std::thread::sleep(Duration::from_millis(40));
                 Ok(())
             }
-            fn write_audio(&mut self, _: &mut Packet, _: Rational) -> Result<(), EgressError> {
-                Ok(())
-            }
-            fn finish(&mut self, _: i64) -> Result<(), EgressError> {
+            fn finish(&mut self, _: &EgressControl) -> Result<(), EgressError> {
                 Ok(())
             }
         }
         let mut live = LiveEgress::spawn(
             TrickleSink,
             EgressOptions {
-                queue_capacity: 32,
+                max_queue_packets: 32,
                 network_timeout: Duration::from_millis(90),
-                max_reconnect_attempts: 0,
+                finish_timeout: Duration::from_millis(90),
+                max_reconnect_attempts: Some(0),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         for (i, pkt) in encoded.iter().cycle().take(20).enumerate() {
             let pts_us = i as i64 * 33_333;
-            live.try_push_video(
-                OwnedPacket(pkt.0.clone()),
+            push_video(
+                &live,
+                OwnedPacket::new(pkt.as_packet().clone()),
                 Rational(1, 1_000_000),
                 i % 4 == 0,
                 pts_us,
@@ -911,7 +980,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             );
         }
         let t0 = Instant::now();
-        let status = live.finish(20 * 33_333);
+        let status = live.finish();
         assert!(
             t0.elapsed() < Duration::from_millis(500),
             "drain timeout must cap finish(), elapsed {:?}",
@@ -927,27 +996,24 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
     {
         struct PanickingSink;
         impl PacketSink for PanickingSink {
-            fn connect(&mut self) -> Result<(), EgressError> {
+            type Packet = FfmpegPacket;
+            fn connect(&mut self, _: &EgressControl) -> Result<(), EgressError> {
                 panic!("simulated transport panic");
             }
-            fn write_video(
+            fn write(
                 &mut self,
-                _: &mut Packet,
-                _: Rational,
-                _: i64,
-                _: i64,
+                _: Self::Packet,
+                _: WriteContext,
+                _: &EgressControl,
             ) -> Result<(), EgressError> {
                 Ok(())
             }
-            fn write_audio(&mut self, _: &mut Packet, _: Rational) -> Result<(), EgressError> {
-                Ok(())
-            }
-            fn finish(&mut self, _: i64) -> Result<(), EgressError> {
+            fn finish(&mut self, _: &EgressControl) -> Result<(), EgressError> {
                 Ok(())
             }
         }
-        let mut live = LiveEgress::spawn(PanickingSink, EgressOptions::default());
-        let status = live.finish(0);
+        let mut live = LiveEgress::spawn(PanickingSink, EgressOptions::default()).unwrap();
+        let status = live.finish();
         assert!(live.is_closed());
         assert!(
             matches!(status, StreamStatus::Failed(ref msg) if msg.contains("panicked")),
@@ -972,7 +1038,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
         .unwrap();
         let src_tb = Rational(1, 90_000);
         for (i, pkt) in encoded.iter().take(4).enumerate() {
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             let pts_90k = (i as i64) * 3_000;
             copy.set_pts(Some(pts_90k));
             copy.set_dts(Some(pts_90k));
@@ -1011,17 +1077,17 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
         let live = LiveEgress::spawn(
             sink,
             EgressOptions {
-                pace_media: true,
                 interrupted: Some(interrupted.clone()),
                 ..Default::default()
             },
-        );
-        let mut tee = PacketTee::new(local, live);
+        )
+        .unwrap();
+        let mut tee = PacketTee::new(local, live, true, true, AudioMuteControl::default());
         for (i, pkt) in encoded.iter().take(6).enumerate() {
             if i == 2 {
                 interrupted.store(true, Ordering::Relaxed);
             }
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             // Large future PTS after cancel ensures pacing would block/return Cancelled if propagated.
             let pts_us = if i < 2 {
                 (i as i64) * 33_333
@@ -1033,7 +1099,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             tee.write_video(&mut copy, Rational(1, 1_000_000), pts_us, 33_333)
                 .unwrap();
         }
-        tee.finish(6_000_000).unwrap();
+        tee.finish().unwrap();
         let mut ictx = format::input(&cancel_path).unwrap();
         let local_packets = ictx.packets().count();
         assert_eq!(local_packets, 6, "cancel must not drop local master tail");
@@ -1068,21 +1134,51 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
         let mut live = LiveEgress::spawn(
             sink,
             EgressOptions {
-                queue_capacity: 2,
-                max_reconnect_attempts: 2,
-                reconnect_backoff: Duration::from_millis(5),
+                max_queue_packets: 2,
+                max_queue_age: None,
+                max_reconnect_attempts: Some(2),
+                initial_reconnect_backoff: Duration::from_millis(5),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let tb = Rational(1, 1_000_000);
-        // Packet 0 enters write_video and pauses before failing.
-        assert!(live.try_push_video(OwnedPacket(encoded[0].0.clone()), tb, true, 0, 33_333));
+        // Packet 0 enters write and pauses before failing.
+        assert!(push_video(
+            &live,
+            OwnedPacket::new(encoded[0].as_packet().clone()),
+            tb,
+            true,
+            0,
+            33_333
+        ));
         ctrl.wait_until_paused();
 
         // Fill queue with [K1(100), P2(200)], then overflow P3(300) so awaiting_keyframe = true.
-        assert!(live.try_push_video(OwnedPacket(encoded[0].0.clone()), tb, true, 100, 33_333));
-        assert!(live.try_push_video(OwnedPacket(encoded[1].0.clone()), tb, false, 200, 33_333));
-        assert!(!live.try_push_video(OwnedPacket(encoded[2].0.clone()), tb, false, 300, 33_333));
+        assert!(push_video(
+            &live,
+            OwnedPacket::new(encoded[0].as_packet().clone()),
+            tb,
+            true,
+            100,
+            33_333
+        ));
+        assert!(push_video(
+            &live,
+            OwnedPacket::new(encoded[1].as_packet().clone()),
+            tb,
+            false,
+            200,
+            33_333
+        ));
+        assert!(!push_video(
+            &live,
+            OwnedPacket::new(encoded[2].as_packet().clone()),
+            tb,
+            false,
+            300,
+            33_333
+        ));
 
         // Release failing write 0 -> triggers reconnect while [K1(100), P2(200)] remain queued.
         ctrl.resume();
@@ -1093,9 +1189,23 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
         }
 
         // P4(400) arrives after missing P3(300): must still be dropped until K2(500).
-        assert!(!live.try_push_video(OwnedPacket(encoded[3].0.clone()), tb, false, 400, 33_333));
-        assert!(live.try_push_video(OwnedPacket(encoded[0].0.clone()), tb, true, 500, 33_333));
-        assert_eq!(live.finish(600), StreamStatus::Finished);
+        assert!(!push_video(
+            &live,
+            OwnedPacket::new(encoded[3].as_packet().clone()),
+            tb,
+            false,
+            400,
+            33_333
+        ));
+        assert!(push_video(
+            &live,
+            OwnedPacket::new(encoded[0].as_packet().clone()),
+            tb,
+            true,
+            500,
+            33_333
+        ));
+        assert_eq!(live.finish(), StreamStatus::Finished);
 
         let pts: Vec<i64> = ctrl
             .received_snapshot()
@@ -1230,7 +1340,7 @@ fn rtmps_rejects_untrusted_certificate_before_sending_media() {
 
     let (params, _) = encode_h264_packets(4, 4);
     let url = format!("rtmps://{address}/live/tls-check");
-    let stop = Arc::new(AtomicBool::new(false));
+    let control = EgressControl::new(Duration::from_secs(3), None);
     let mut sink = NetworkSink::new(
         url,
         ContainerPolicy::for_container(Container::Flv),
@@ -1241,13 +1351,9 @@ fn rtmps_rejects_untrusted_certificate_before_sending_media() {
         None,
         true,
         AudioMuteControl::default(),
-        Duration::from_secs(3),
-        None,
-        stop,
-        FinishDeadline::new(),
     );
     let err = sink
-        .connect()
+        .connect(&control)
         .expect_err("rtmps:// with tls_verify=1 must reject self-signed certificate");
     assert!(matches!(err, EgressError::Transport(_)), "got {err:?}");
 
@@ -1273,28 +1379,26 @@ fn rtmps_rejects_untrusted_certificate_before_sending_media() {
 fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
     use reco_core::sink::PacingTracker;
 
-    use super::{MediaPacer, QueueState, SharedQueue, StreamMonitor};
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(SharedQueue {
-        state: Mutex::new(QueueState::new(4)),
-        cvar: Condvar::new(),
-        monitor: StreamMonitor::new(StreamStatus::Live),
-        interrupted: None,
-        stop: Arc::clone(&stop),
-        finish_deadline: FinishDeadline::new(),
-    });
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let control = EgressControl::new(Duration::from_secs(5), Some(Arc::clone(&interrupted)));
+    let closed_lock = Arc::new(Mutex::new(false));
     let tracker = PacingTracker::new();
     let mut pacer = MediaPacer::default();
     // Anchor origin at pts = 0.
-    pacer.pace(0, &shared, Some(&tracker)).unwrap();
+    pacer.pace(0, &control, || false, Some(&tracker)).unwrap();
 
-    let worker_shared = Arc::clone(&shared);
+    let worker_control = control.clone();
+    let worker_lock = Arc::clone(&closed_lock);
     let worker_tracker = tracker.clone();
     let t_start = Instant::now();
     let handle = std::thread::spawn(move || {
         // 200 ms target spans multiple 20 ms sleep chunks.
-        pacer.pace(200_000, &worker_shared, Some(&worker_tracker))
+        pacer.pace(
+            200_000,
+            &worker_control,
+            || *worker_lock.lock().unwrap(),
+            Some(&worker_tracker),
+        )
     });
 
     // Wait until the first 20 ms sleep chunk begins.
@@ -1304,9 +1408,9 @@ fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    // Hold `shared.state` across the chunk boundary so the pacer blocks on mutex acquisition
-    // between chunk 1 and chunk 2. The sleep guard must drop BEFORE waiting on the mutex.
-    let lock_guard = shared.state.lock().unwrap();
+    // Hold `closed_lock` across the chunk boundary so the pacer blocks between chunk 1 and chunk 2.
+    // The sleep guard must drop BEFORE invoking `is_closed()`.
+    let lock_guard = closed_lock.lock().unwrap();
     let chunk_drop_deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let p0 = Instant::now();
@@ -1317,7 +1421,7 @@ fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
         }
         assert!(
             Instant::now() < chunk_drop_deadline,
-            "PacingSleepGuard stayed active across shared.state.lock() contention"
+            "PacingSleepGuard stayed active across closed_lock contention"
         );
     }
 
@@ -1331,7 +1435,7 @@ fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
         "mutex contention between pacing chunks must never be counted as pacing sleep"
     );
 
-    stop.store(true, Ordering::Relaxed);
+    interrupted.store(true, Ordering::Relaxed);
     drop(lock_guard);
     assert!(matches!(
         handle.join().unwrap(),
@@ -1491,8 +1595,6 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             None,
         )
         .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let finish_deadline = FinishDeadline::new();
         let flv_sink = NetworkSink::new(
             live_flv.to_string_lossy().into_owned(),
             ContainerPolicy::for_container(Container::Flv),
@@ -1502,27 +1604,24 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             OwnedParameters::copy_from(v_params.as_params()),
             Some((OwnedParameters::copy_from(&a_params), a_tb)),
             true,
-            mute,
-            Duration::from_secs(5),
-            None,
-            stop.clone(),
-            finish_deadline.clone(),
+            mute.clone(),
         );
-        let live = LiveEgress::spawn_with_control(
+        let live = LiveEgress::spawn(
             flv_sink,
             EgressOptions {
-                queue_capacity: 256,
+                max_queue_packets: 256,
+                require_initial_keyframe: false,
+                network_timeout: Duration::from_secs(5),
+                finish_timeout: Duration::from_secs(5),
                 ..Default::default()
             },
-            false,
-            stop,
-            finish_deadline,
-        );
+        )
+        .unwrap();
         let mon = live.monitor();
-        let mut tee = PacketTee::new(local, live);
+        let mut tee = PacketTee::new(local, live, true, false, mute);
         let mut a_cursor = 0usize;
         for pkt in &v_packets {
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             let pts = copy.pts().unwrap_or(0);
             while a_cursor < a_packets.len() {
                 let a_us = a_packets[a_cursor]
@@ -1543,7 +1642,7 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             let mut copy = pkt.clone();
             tee.write_audio(&mut copy, a_tb).unwrap();
         }
-        tee.finish(video_end_us).unwrap();
+        tee.finish().unwrap();
         assert_eq!(mon.status(), StreamStatus::Finished);
 
         assert!(
@@ -1578,8 +1677,6 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             None,
         )
         .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let finish_deadline = FinishDeadline::new();
         let flv_sink = NetworkSink::new(
             live_flv.to_string_lossy().into_owned(),
             ContainerPolicy::for_container(Container::Flv),
@@ -1589,27 +1686,24 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             OwnedParameters::copy_from(v_params.as_params()),
             None,
             true,
-            mute,
-            Duration::from_secs(5),
-            None,
-            stop.clone(),
-            finish_deadline.clone(),
+            mute.clone(),
         );
-        let live = LiveEgress::spawn_with_control(
+        let live = LiveEgress::spawn(
             flv_sink,
             EgressOptions {
-                queue_capacity: 256,
+                max_queue_packets: 256,
+                require_initial_keyframe: false,
+                network_timeout: Duration::from_secs(5),
+                finish_timeout: Duration::from_secs(5),
                 ..Default::default()
             },
-            false,
-            stop,
-            finish_deadline,
-        );
+        )
+        .unwrap();
         let mon = live.monitor();
-        let mut tee = PacketTee::new(local, live);
+        let mut tee = PacketTee::new(local, live, true, false, mute);
         let mut a_cursor = 0usize;
         for pkt in &v_packets {
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             let pts = copy.pts().unwrap_or(0);
             while a_cursor < a_packets.len() {
                 let a_us = a_packets[a_cursor]
@@ -1630,7 +1724,7 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             let mut copy = pkt.clone();
             tee.write_audio(&mut copy, a_tb).unwrap();
         }
-        tee.finish(video_end_us).unwrap();
+        tee.finish().unwrap();
         assert_eq!(mon.status(), StreamStatus::Finished);
 
         let (local_samples, local_dts, _) =
@@ -1672,8 +1766,7 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             None,
         )
         .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let finish_deadline = FinishDeadline::new();
+        let control = EgressControl::new(Duration::from_secs(5), None);
         let mut flv_sink = NetworkSink::new(
             live_flv.to_string_lossy().into_owned(),
             ContainerPolicy::for_container(Container::Flv),
@@ -1684,18 +1777,14 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
             Some((OwnedParameters::copy_from(&a_params), a_tb)),
             true,
             mute.clone(),
-            Duration::from_secs(5),
-            None,
-            stop,
-            finish_deadline,
         );
-        flv_sink.connect().unwrap();
+        flv_sink.connect(&control).unwrap();
         let mut local = local;
         // 96 AAC packets (~2.0s): [0..30) unmuted, [30..66) live muted, [66..96) unmuted again.
         let mut a_cursor = 0usize;
         for pkt in &v_packets {
-            let mut v_local = pkt.0.clone();
-            let mut v_live = pkt.0.clone();
+            let mut v_local = pkt.as_packet().clone();
+            let v_live = pkt.as_packet().clone();
             let pts = v_local.pts().unwrap_or(0);
             while a_cursor < a_packets.len() {
                 let a_us = a_packets[a_cursor]
@@ -1708,25 +1797,61 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
                 }
                 mute.set_live_muted((30..66).contains(&a_cursor));
                 let mut a_local = a_packets[a_cursor].clone();
-                let mut a_live = a_packets[a_cursor].clone();
+                let (a_pkt, a_meta) = FfmpegPacket::audio(
+                    OwnedPacket::new(a_packets[a_cursor].clone()),
+                    a_tb,
+                    mute.is_live_muted(),
+                );
                 local.write_audio(&mut a_local, a_tb).unwrap();
-                flv_sink.write_audio(&mut a_live, a_tb).unwrap();
+                flv_sink
+                    .write(
+                        a_pkt,
+                        WriteContext {
+                            meta: a_meta,
+                            discontinuity: false,
+                            queue_age: Duration::ZERO,
+                        },
+                        &control,
+                    )
+                    .unwrap();
                 a_cursor += 1;
             }
             local.write_video(&mut v_local, v_tb, 33_333).unwrap();
+            let is_key = v_live.is_key();
+            let (v_pkt, v_meta) =
+                FfmpegPacket::video(OwnedPacket::new(v_live), v_tb, is_key, pts, 33_333);
             flv_sink
-                .write_video(&mut v_live, v_tb, pts, 33_333)
+                .write(
+                    v_pkt,
+                    WriteContext {
+                        meta: v_meta,
+                        discontinuity: false,
+                        queue_age: Duration::ZERO,
+                    },
+                    &control,
+                )
                 .unwrap();
         }
         for (i, pkt) in a_packets.iter().enumerate().skip(a_cursor) {
             mute.set_live_muted((30..66).contains(&i));
             let mut a_local = pkt.clone();
-            let mut a_live = pkt.clone();
+            let (a_pkt, a_meta) =
+                FfmpegPacket::audio(OwnedPacket::new(pkt.clone()), a_tb, mute.is_live_muted());
             local.write_audio(&mut a_local, a_tb).unwrap();
-            flv_sink.write_audio(&mut a_live, a_tb).unwrap();
+            flv_sink
+                .write(
+                    a_pkt,
+                    WriteContext {
+                        meta: a_meta,
+                        discontinuity: false,
+                        queue_age: Duration::ZERO,
+                    },
+                    &control,
+                )
+                .unwrap();
         }
         local.finish().unwrap();
-        flv_sink.finish(video_end_us).unwrap();
+        flv_sink.finish(&control).unwrap();
 
         let (live_samples, live_dts, _) =
             decode_audio_stats(&live_flv).expect("dynamic live FLV must decode");
@@ -1780,7 +1905,7 @@ fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
         )
         .unwrap();
         for pkt in &v_packets {
-            let mut copy = pkt.0.clone();
+            let mut copy = pkt.as_packet().clone();
             local.write_video(&mut copy, v_tb, 33_333).unwrap();
         }
         for (i, pkt) in a_packets.iter().enumerate() {
@@ -1948,8 +2073,7 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
     {
         let out_flv = dir.path().join("remux_muted_2s.flv");
         let mute = AudioMuteControl::new(false, false);
-        let stop = Arc::new(AtomicBool::new(false));
-        let finish_deadline = FinishDeadline::new();
+        let control = EgressControl::new(Duration::from_secs(5), None);
         let mut sink = NetworkSink::new(
             out_flv.to_string_lossy().into_owned(),
             ContainerPolicy::for_container(Container::Flv),
@@ -1960,12 +2084,8 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
             Some((OwnedParameters::copy_from(&a_params), a_tb)),
             true,
             mute.clone(),
-            Duration::from_secs(5),
-            None,
-            stop,
-            finish_deadline,
         );
-        sink.connect().unwrap();
+        sink.connect(&control).unwrap();
 
         let mut a_cursor = 0usize;
         let mut prev_len = sink.bytes_written();
@@ -1987,12 +2107,37 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
                     break;
                 }
                 mute.set_live_muted((500_000..2_500_000).contains(&a_us));
-                let mut ap = a_pkts[a_cursor].clone();
-                sink.write_audio(&mut ap, a_tb).unwrap();
+                let (ap, ameta) = FfmpegPacket::audio(
+                    OwnedPacket::new(a_pkts[a_cursor].clone()),
+                    a_tb,
+                    mute.is_live_muted(),
+                );
+                sink.write(
+                    ap,
+                    WriteContext {
+                        meta: ameta,
+                        discontinuity: false,
+                        queue_age: Duration::ZERO,
+                    },
+                    &control,
+                )
+                .unwrap();
                 a_cursor += 1;
             }
-            let mut v_copy = vp.clone();
-            sink.write_video(&mut v_copy, v_tb, v_us, 33_333).unwrap();
+            let v_copy = vp.clone();
+            let is_key = v_copy.is_key();
+            let (vpkt, vmeta) =
+                FfmpegPacket::video(OwnedPacket::new(v_copy), v_tb, is_key, v_us, 33_333);
+            sink.write(
+                vpkt,
+                WriteContext {
+                    meta: vmeta,
+                    discontinuity: false,
+                    queue_age: Duration::ZERO,
+                },
+                &control,
+            )
+            .unwrap();
             let cur_len = sink.bytes_written();
             if cur_len > prev_len {
                 prev_len = cur_len;
@@ -2002,7 +2147,7 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
                 max_stall_frames = max_stall_frames.max(stall_frames);
             }
         }
-        sink.finish(3_500_000).unwrap();
+        sink.finish(&control).unwrap();
 
         assert!(
             max_stall_frames <= 3,
@@ -2038,8 +2183,7 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
     {
         let out_flv = dir.path().join("delay_2000ms.flv");
         let mute = AudioMuteControl::new(false, false);
-        let stop = Arc::new(AtomicBool::new(false));
-        let finish_deadline = FinishDeadline::new();
+        let control = EgressControl::new(Duration::from_secs(5), None);
         let delay_us = 2_000_000i64;
         let delay_a = delay_us.rescale((1, 1_000_000), a_tb);
         let mut sink = NetworkSink::new(
@@ -2052,13 +2196,9 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
             Some((OwnedParameters::copy_from(&a_params), a_tb)),
             true,
             mute,
-            Duration::from_secs(5),
-            None,
-            stop,
-            finish_deadline,
         )
         .with_leading_silence_limit_us(delay_us);
-        sink.connect().unwrap();
+        sink.connect(&control).unwrap();
 
         let mut a_cursor = 0usize;
         let mut prev_len = sink.bytes_written();
@@ -2087,11 +2227,33 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
                 if let Some(dts) = ap.dts() {
                     ap.set_dts(Some(dts + delay_a));
                 }
-                sink.write_audio(&mut ap, a_tb).unwrap();
+                let (apkt, ameta) = FfmpegPacket::audio(OwnedPacket::new(ap), a_tb, false);
+                sink.write(
+                    apkt,
+                    WriteContext {
+                        meta: ameta,
+                        discontinuity: false,
+                        queue_age: Duration::ZERO,
+                    },
+                    &control,
+                )
+                .unwrap();
                 a_cursor += 1;
             }
-            let mut v_copy = vp.clone();
-            sink.write_video(&mut v_copy, v_tb, v_us, 33_333).unwrap();
+            let v_copy = vp.clone();
+            let is_key = v_copy.is_key();
+            let (vpkt, vmeta) =
+                FfmpegPacket::video(OwnedPacket::new(v_copy), v_tb, is_key, v_us, 33_333);
+            sink.write(
+                vpkt,
+                WriteContext {
+                    meta: vmeta,
+                    discontinuity: false,
+                    queue_age: Duration::ZERO,
+                },
+                &control,
+            )
+            .unwrap();
             let cur_len = sink.bytes_written();
             if cur_len > prev_len {
                 prev_len = cur_len;
@@ -2101,7 +2263,7 @@ fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video()
                 max_stall_frames = max_stall_frames.max(stall_frames);
             }
         }
-        sink.finish(3_500_000).unwrap();
+        sink.finish(&control).unwrap();
 
         assert!(
             max_stall_frames <= 3,
@@ -2489,5 +2651,309 @@ fn direct_mpegts_adts_aac_supports_start_muted_and_runtime_unmute() {
     assert!(
         tail_peak > 0.25,
         "unmuting direct .ts ADTS stream at frame 30 must restore audible audio: {tail_peak}"
+    );
+}
+
+#[test]
+fn owned_packet_try_share_is_zero_copy_and_header_independent() {
+    use ffmpeg_next::packet::Ref as _;
+
+    let (_, encoded) = encode_h264_packets(4, 4);
+    let mut original = encoded[0].as_packet().clone();
+    original.set_pts(Some(1000));
+    original.set_dts(Some(1000));
+    original.set_stream(0);
+
+    let mut owned = OwnedPacket::new(original);
+    let shared = owned.try_share().unwrap();
+    // SAFETY: both `owned` and `shared` are live FFmpeg packets backed by `AVBufferRef`.
+    let (orig_ptr, shared_ptr) = unsafe {
+        (
+            (*owned.as_packet().as_ptr()).data,
+            (*shared.as_packet().as_ptr()).data,
+        )
+    };
+    assert!(!orig_ptr.is_null());
+    assert_eq!(
+        orig_ptr, shared_ptr,
+        "OwnedPacket::try_share must share AVBufferRef payload without copying"
+    );
+
+    // Rescaling timestamps and changing stream index on `owned` must not mutate `shared`.
+    let _ = owned.prepare_for_mux(2, Rational(1, 1_000_000), Rational(1, 90_000), None);
+    assert_eq!(shared.as_packet().stream(), 0);
+    assert_eq!(shared.as_packet().pts(), Some(1000));
+    assert_eq!(shared.as_packet().dts(), Some(1000));
+}
+
+#[test]
+fn silent_audio_rebases_forward_on_discontinuity_without_synthesizing_gap() {
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let (params, encoded) = encode_h264_packets(4, 4);
+    let flv_path = dir.path().join("discontinuity_gap.flv");
+    let control = EgressControl::new(Duration::from_secs(5), None);
+    let mut sink = NetworkSink::new(
+        flv_path.to_string_lossy().into_owned(),
+        ContainerPolicy::for_container(Container::Flv),
+        OutputColor::default(),
+        Rational(30, 1),
+        false,
+        params,
+        None,
+        true,
+        AudioMuteControl::default(),
+    );
+    sink.connect(&control).unwrap();
+
+    // Frame 0 at t = 0, then a 10-second drop-gap discontinuity to Frame 1 at t = 10s.
+    let mut p0 = encoded[0].as_packet().clone();
+    p0.set_pts(Some(0));
+    p0.set_dts(Some(0));
+    let (pkt0, meta0) = FfmpegPacket::video(
+        OwnedPacket::new(p0),
+        Rational(1, 1_000_000),
+        true,
+        0,
+        33_333,
+    );
+    sink.write(
+        pkt0,
+        WriteContext {
+            meta: meta0,
+            discontinuity: false,
+            queue_age: Duration::ZERO,
+        },
+        &control,
+    )
+    .unwrap();
+
+    let mut p1 = encoded[0].as_packet().clone();
+    p1.set_pts(Some(10_000_000));
+    p1.set_dts(Some(10_000_000));
+    let (pkt1, meta1) = FfmpegPacket::video(
+        OwnedPacket::new(p1),
+        Rational(1, 1_000_000),
+        true,
+        10_000_000,
+        33_333,
+    );
+    sink.write(
+        pkt1,
+        WriteContext {
+            meta: meta1,
+            discontinuity: true,
+            queue_age: Duration::ZERO,
+        },
+        &control,
+    )
+    .unwrap();
+    sink.finish(&control).unwrap();
+
+    // Without discontinuity rebasing, 10 seconds at 44.1kHz / 1024 would synthesize ~430 AAC frames.
+    // With discontinuity rebasing, only a handful of silent frames covering the 2 video frames are written.
+    let mut ictx = format::input(&flv_path).unwrap();
+    let audio_packets = ictx
+        .packets()
+        .filter(|(s, _)| s.parameters().medium() == ffmpeg::media::Type::Audio)
+        .count();
+    assert!(
+        audio_packets < 20,
+        "discontinuity must rebase silent AAC forward instead of synthesizing 10s gap; got {audio_packets} audio packets"
+    );
+}
+
+#[test]
+fn ffmpeg_error_classifier_separates_config_fatal_and_transport() {
+    use super::rtmp::classify_ffmpeg_code;
+    use ffmpeg_next::sys;
+
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_PROTOCOL_NOT_FOUND, false),
+        EgressError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_MUXER_NOT_FOUND, false),
+        EgressError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_ENCODER_NOT_FOUND, false),
+        EgressError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_OPTION_NOT_FOUND, false),
+        EgressError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR(sys::EINVAL), false),
+        EgressError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_INVALIDDATA, false),
+        EgressError::InvalidConfig(_)
+    ));
+
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_HTTP_UNAUTHORIZED, false),
+        EgressError::Fatal(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR_HTTP_FORBIDDEN, false),
+        EgressError::Fatal(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR(sys::EACCES), false),
+        EgressError::Fatal(_)
+    ));
+
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR(sys::EPIPE), false),
+        EgressError::Transport(_)
+    ));
+    assert!(matches!(
+        classify_ffmpeg_code(sys::AVERROR(sys::ETIMEDOUT), false),
+        EgressError::Transport(_)
+    ));
+    assert_eq!(
+        classify_ffmpeg_code(sys::AVERROR(sys::EPIPE), true),
+        EgressError::Cancelled
+    );
+}
+
+#[test]
+fn audio_enqueued_while_live_muted_remains_silent_even_if_unmuted_before_drain() {
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let (v_params, v_packets) = encode_h264_packets(20, 10);
+    let (a_params, a_packets) = encode_aac_tone_packets(48_000, 32);
+    let a_tb = Rational(1, 48_000);
+    let v_tb = Rational(1, 1_000_000);
+
+    // Wrap `NetworkSink` in a pausable delegate so packets sit queued while we unmute.
+    struct PausableNetworkSink {
+        inner: NetworkSink,
+        paused: Arc<(Mutex<bool>, Condvar)>,
+        entered: Arc<AtomicBool>,
+    }
+    impl PacketSink for PausableNetworkSink {
+        type Packet = FfmpegPacket;
+        fn connect(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+            self.inner.connect(control)
+        }
+        fn write(
+            &mut self,
+            packet: Self::Packet,
+            ctx: WriteContext,
+            control: &EgressControl,
+        ) -> Result<(), EgressError> {
+            {
+                let (lock, cvar) = &*self.paused;
+                let mut g = lock.lock().unwrap();
+                while *g {
+                    self.entered.store(true, Ordering::Release);
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+            self.inner.write(packet, ctx, control)
+        }
+        fn flush(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+            self.inner.flush(control)
+        }
+        fn finish(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+            self.inner.finish(control)
+        }
+    }
+
+    let local_mp4 = dir.path().join("enqueue_mute_local.mp4");
+    let live_flv = dir.path().join("enqueue_mute_live.flv");
+    let mute = AudioMuteControl::new(false, true);
+    let local = LocalMuxer::open(
+        &local_mp4,
+        Container::Mp4,
+        v_params.as_params(),
+        Rational(30, 1),
+        false,
+        Some((&a_params, a_tb)),
+        mute.clone(),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let paused = Arc::new((Mutex::new(true), Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let flv_sink = NetworkSink::new(
+        live_flv.to_string_lossy().into_owned(),
+        ContainerPolicy::for_container(Container::Flv),
+        OutputColor::default(),
+        Rational(30, 1),
+        false,
+        OwnedParameters::copy_from(v_params.as_params()),
+        Some((OwnedParameters::copy_from(&a_params), a_tb)),
+        true,
+        mute.clone(),
+    );
+    let live = LiveEgress::spawn(
+        PausableNetworkSink {
+            inner: flv_sink,
+            paused: Arc::clone(&paused),
+            entered: Arc::clone(&entered),
+        },
+        EgressOptions {
+            max_queue_packets: 128,
+            max_queue_age: None,
+            require_initial_keyframe: false,
+            network_timeout: Duration::from_secs(5),
+            finish_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tee = PacketTee::new(local, live, true, false, mute.clone());
+
+    // Enqueue all audio & video while live is muted and worker is paused on the first packet.
+    let mut a_cursor = 0usize;
+    for pkt in &v_packets {
+        let mut v_copy = pkt.as_packet().clone();
+        let pts = v_copy.pts().unwrap_or(0);
+        while a_cursor < a_packets.len() {
+            let a_us = a_packets[a_cursor]
+                .dts()
+                .or_else(|| a_packets[a_cursor].pts())
+                .unwrap_or(0)
+                .rescale(a_tb, v_tb);
+            if a_us > pts {
+                break;
+            }
+            let mut a_copy = a_packets[a_cursor].clone();
+            tee.write_audio(&mut a_copy, a_tb).unwrap();
+            a_cursor += 1;
+        }
+        tee.write_video(&mut v_copy, v_tb, pts, 33_333).unwrap();
+    }
+    for pkt in &a_packets[a_cursor..] {
+        let mut a_copy = pkt.clone();
+        tee.write_audio(&mut a_copy, a_tb).unwrap();
+    }
+
+    // Wait until worker is paused, then unmute live BEFORE the queue drains.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !entered.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "pausable sink never entered write"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    mute.set_live_muted(false);
+    *paused.0.lock().unwrap() = false;
+    paused.1.notify_all();
+    tee.finish().unwrap();
+
+    // Every audio packet was enqueued while muted, so live FLV must remain 100% silent.
+    let (live_samples, _, _) = decode_audio_stats(&live_flv).expect("live FLV must decode");
+    let (live_peak, _) = peak_and_rms(&live_samples);
+    assert_eq!(
+        live_peak, 0.0,
+        "packets queued while live-muted leaked audio after later unmute: peak={live_peak}"
     );
 }

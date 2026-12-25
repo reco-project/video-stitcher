@@ -1,7 +1,7 @@
 //! Declarative one-shot stitching job (`StitchConfig` + `run_stitch_job`).
 //!
 //! Orchestrates calibration loading, source opening, unified [`Session`] setup
-//! (GPU or CPU), encoder + [`crate::egress::PacketTee`] live RTMP output,
+//! (GPU or CPU), encoder + live RTMP egress tee output,
 //! audio stream copy, lookahead memory budgeting, and optional stacked replay.
 //!
 //! # Example
@@ -356,7 +356,7 @@ pub struct StitchConfig {
     pub encoder_device: Option<String>,
     /// Override encoder preset string.
     pub preset: Option<String>,
-    /// Optional RTMP/RTMPS URL for simultaneous live tee via [`crate::egress::PacketTee`].
+    /// Optional RTMP/RTMPS URL for simultaneous live tee via [`crate::egress`].
     pub stream_url: Option<String>,
     /// Free-form text embedded in container `comment` metadata tag (skipped for network/FLV).
     pub metadata_comment: Option<String>,

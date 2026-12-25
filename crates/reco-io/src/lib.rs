@@ -5,13 +5,12 @@
 //! FFmpeg (files, network streams) and GStreamer (live cameras).
 //!
 //! Enable backends via feature flags:
-//! - `ffmpeg` (default): file decode/encode, RTSP video input, RTMP/RTMPS egress, and stacked-video replay wrappers (protocol availability depends on the FFmpeg build).
+//! - `ffmpeg` (default): file decode/encode, RTSP video input, FFmpeg local muxing & RTMP/RTMPS egress adapters, and stacked-video replay wrappers (protocol availability depends on the FFmpeg build).
 //! - `gpu` (default): native texture sources, GPU stitching, and GPU atlas replay recording. FFmpeg hardware codecs remain available without this feature.
 //! - `gstreamer`: live camera capture (Jetson ISP, V4L2, etc.)
 //! - `rpi`: Raspberry Pi FFmpeg hardware codec hooks
 //! - `profiling`: tracing spans (forwards `reco-core/profiling`)
 
-#[cfg(feature = "ffmpeg")]
 pub mod egress;
 
 #[cfg(feature = "ffmpeg")]

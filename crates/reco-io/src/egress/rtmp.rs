@@ -6,12 +6,15 @@ extern crate ffmpeg_next as ffmpeg;
 use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ffmpeg::{Rational, Rescale, codec, format, sys};
 
-use super::{EgressError, FinishDeadline, OwnedParameters, PacketSink};
+use super::control::{EgressControl, EgressError};
+use super::engine::PacketSink;
+use super::ffmpeg_adapter::{FfmpegPacket, OwnedPacket, OwnedParameters, write_packet_interleaved};
+use super::queue::WriteContext;
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor, apply_video_codec_tag};
 use crate::output::AudioMuteControl;
 
@@ -413,6 +416,10 @@ impl LeadingSilence {
         self.last_dst_dts
     }
 
+    pub(crate) fn cancel_pending(&mut self) {
+        self.received_real_audio = true;
+    }
+
     /// Emit leading silent frames covering `[next_sample, min(video_pts_us, limit_us)]`.
     pub(crate) fn emit_up_to_video<E>(
         &mut self,
@@ -525,59 +532,73 @@ pub(crate) fn validate_rtmp_tee(
     Ok(())
 }
 
+/// Classify an FFmpeg negative status code before stringifying so configuration
+/// and authorization failures fail fast instead of burning reconnect attempts.
+pub(super) fn classify_ffmpeg_code(code: c_int, cancelled: bool) -> EgressError {
+    if cancelled {
+        return EgressError::Cancelled;
+    }
+    let msg = ffmpeg::Error::from(code).to_string();
+    if code == sys::AVERROR_PROTOCOL_NOT_FOUND
+        || code == sys::AVERROR_MUXER_NOT_FOUND
+        || code == sys::AVERROR_ENCODER_NOT_FOUND
+        || code == sys::AVERROR_OPTION_NOT_FOUND
+        || code == sys::AVERROR(sys::EINVAL)
+        || code == sys::AVERROR_INVALIDDATA
+    {
+        EgressError::InvalidConfig(msg)
+    } else if code == sys::AVERROR_HTTP_UNAUTHORIZED
+        || code == sys::AVERROR_HTTP_FORBIDDEN
+        || code == sys::AVERROR(sys::EACCES)
+    {
+        EgressError::Fatal(msg)
+    } else {
+        EgressError::Transport(msg)
+    }
+}
+
+fn classify_ffmpeg_error(err: ffmpeg::Error, cancelled: bool) -> EgressError {
+    classify_ffmpeg_code(c_int::from(err), cancelled)
+}
+
 struct InterruptState {
-    cancelled: Option<Arc<AtomicBool>>,
-    stop: Arc<AtomicBool>,
-    finish_deadline: Arc<FinishDeadline>,
-    deadline_ms: AtomicU64,
+    control: EgressControl,
+    op_deadline_us: AtomicU64,
 }
 
 impl InterruptState {
-    fn new(
-        cancelled: Option<Arc<AtomicBool>>,
-        stop: Arc<AtomicBool>,
-        finish_deadline: Arc<FinishDeadline>,
-    ) -> Arc<Self> {
+    fn new(control: EgressControl) -> Arc<Self> {
         Arc::new(Self {
-            cancelled,
-            stop,
-            finish_deadline,
-            deadline_ms: AtomicU64::new(u64::MAX),
+            control,
+            op_deadline_us: AtomicU64::new(u64::MAX),
         })
     }
 
     fn is_cancelled(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-            || self
-                .cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        self.control.is_cancelled()
     }
 
     fn arm(&self, timeout: Duration) {
+        let effective = self.control.effective_timeout(timeout);
         let deadline = self
-            .finish_deadline
-            .elapsed_ms()
-            .saturating_add(timeout.as_millis().min(u64::MAX as u128) as u64);
-        self.deadline_ms.store(deadline, Ordering::Relaxed);
+            .control
+            .elapsed_us()
+            .saturating_add(effective.as_micros().min(u64::MAX as u128) as u64);
+        self.op_deadline_us.store(deadline, Ordering::Relaxed);
     }
 
     fn disarm(&self) {
-        self.deadline_ms.store(u64::MAX, Ordering::Relaxed);
+        self.op_deadline_us.store(u64::MAX, Ordering::Relaxed);
     }
 }
 
 extern "C" fn interrupt_cb(opaque: *mut c_void) -> c_int {
     // SAFETY: `ActiveNetworkOutput` drops `octx` before `interrupt` so pointer stays valid.
     let state = unsafe { &*opaque.cast::<InterruptState>() };
-    if state.is_cancelled() {
+    if state.control.is_cancelled() || state.control.is_finish_expired() {
         return 1;
     }
-    let deadline = state
-        .deadline_ms
-        .load(Ordering::Relaxed)
-        .min(state.finish_deadline.deadline_ms());
-    (state.finish_deadline.elapsed_ms() >= deadline) as c_int
+    (state.control.elapsed_us() >= state.op_deadline_us.load(Ordering::Relaxed)) as c_int
 }
 
 enum NetworkAudio {
@@ -599,6 +620,7 @@ struct ActiveNetworkOutput {
     video_time_base: Rational,
     audio: NetworkAudio,
     header_written: bool,
+    last_video_end_us: i64,
 }
 
 // SAFETY: Exclusively owned by the single `LiveEgress` worker thread.
@@ -606,11 +628,7 @@ unsafe impl Send for ActiveNetworkOutput {}
 
 impl ActiveNetworkOutput {
     fn map_err(&self, err: ffmpeg::Error) -> EgressError {
-        if self.interrupt.is_cancelled() {
-            EgressError::Cancelled
-        } else {
-            EgressError::Transport(err.to_string())
-        }
+        classify_ffmpeg_error(err, self.interrupt.is_cancelled())
     }
 
     fn with_deadline<T>(
@@ -653,10 +671,6 @@ pub(crate) struct NetworkSink {
     audio_mute: AudioMuteControl,
     leading_silence_limit_us: i64,
     connected_once: bool,
-    timeout: Duration,
-    cancelled: Option<Arc<AtomicBool>>,
-    stop: Arc<AtomicBool>,
-    finish_deadline: Arc<FinishDeadline>,
     active: Option<ActiveNetworkOutput>,
 }
 
@@ -672,10 +686,6 @@ impl NetworkSink {
         audio_params: Option<(OwnedParameters, Rational)>,
         synthesize_silent_audio: bool,
         audio_mute: AudioMuteControl,
-        timeout: Duration,
-        cancelled: Option<Arc<AtomicBool>>,
-        stop: Arc<AtomicBool>,
-        finish_deadline: Arc<FinishDeadline>,
     ) -> Self {
         Self {
             url,
@@ -689,10 +699,6 @@ impl NetworkSink {
             audio_mute,
             leading_silence_limit_us: 0,
             connected_once: false,
-            timeout,
-            cancelled,
-            stop,
-            finish_deadline,
             active: None,
         }
     }
@@ -718,184 +724,16 @@ impl NetworkSink {
             }
         }
     }
-}
-
-impl PacketSink for NetworkSink {
-    fn connect(&mut self) -> Result<(), EgressError> {
-        // Close any previous broken session before opening a fresh one.
-        self.active = None;
-
-        let url_c = CString::new(self.url.as_str())
-            .map_err(|_| EgressError::InvalidConfig("output URL contains NUL".into()))?;
-        let muxer_c = CString::new(self.policy.muxer_name()).expect("static muxer name");
-        let interrupt = InterruptState::new(
-            self.cancelled.clone(),
-            self.stop.clone(),
-            Arc::clone(&self.finish_deadline),
-        );
-        if interrupt.is_cancelled() {
-            return Err(EgressError::Cancelled);
-        }
-
-        // SAFETY: allocate unique output context, wrap immediately so failed setup releases it cleanly.
-        let mut octx = unsafe {
-            let mut raw = ptr::null_mut();
-            let res = sys::avformat_alloc_output_context2(
-                &mut raw,
-                ptr::null(),
-                muxer_c.as_ptr(),
-                url_c.as_ptr(),
-            );
-            if res < 0 {
-                return Err(EgressError::Transport(ffmpeg::Error::from(res).to_string()));
-            }
-            let mut octx = format::context::Output::wrap(raw);
-            (*raw).interrupt_callback = sys::AVIOInterruptCB {
-                callback: Some(interrupt_cb),
-                opaque: Arc::as_ptr(&interrupt).cast_mut().cast(),
-            };
-
-            if (*(*raw).oformat).flags & sys::AVFMT_NOFILE == 0 {
-                let mut opts: *mut sys::AVDictionary = ptr::null_mut();
-                if self.url.starts_with("rtmps://") {
-                    let set_res =
-                        sys::av_dict_set(&mut opts, c"tls_verify".as_ptr(), c"1".as_ptr(), 0);
-                    if set_res < 0 {
-                        sys::av_dict_free(&mut opts);
-                        return Err(EgressError::Transport(
-                            ffmpeg::Error::from(set_res).to_string(),
-                        ));
-                    }
-                }
-                interrupt.arm(self.timeout);
-                let open_res = sys::avio_open2(
-                    &mut (*raw).pb,
-                    url_c.as_ptr(),
-                    sys::AVIO_FLAG_WRITE,
-                    &(*raw).interrupt_callback,
-                    &mut opts,
-                );
-                interrupt.disarm();
-                sys::av_dict_free(&mut opts);
-                if open_res < 0 {
-                    return Err(if interrupt.is_cancelled() {
-                        EgressError::Cancelled
-                    } else {
-                        EgressError::Transport(ffmpeg::Error::from(open_res).to_string())
-                    });
-                }
-            }
-            let _ = octx.as_mut_ptr();
-            octx
-        };
-
-        let video_index = {
-            let mut ost = octx
-                .add_stream(ffmpeg::encoder::find(codec::Id::None))
-                .map_err(|e| EgressError::Transport(e.to_string()))?;
-            ost.set_parameters(self.video_params.as_params().clone());
-            // SAFETY: newly added stream owns writable codec parameters.
-            unsafe {
-                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
-            }
-            ost.set_rate(self.fps);
-            ost.set_avg_frame_rate(self.fps);
-            ost.index()
-        };
-        if self.apply_hvc1_tag {
-            apply_video_codec_tag(&mut octx, video_index, self.video_params.as_params().id());
-        }
-
-        let mut audio = if let Some((ref params, tb)) = self.audio_params {
-            let mut ost = octx
-                .add_stream(ffmpeg::encoder::find(codec::Id::None))
-                .map_err(|e| EgressError::Transport(e.to_string()))?;
-            ost.set_parameters(params.as_params().clone());
-            ost.set_time_base(tb);
-            // SAFETY: newly added stream owns writable codec parameters.
-            unsafe {
-                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
-            }
-            let index = ost.index();
-            let silent_frame = SilentAudioFrame::for_params(params.as_params());
-            NetworkAudio::Copy {
-                index,
-                time_base: tb,
-                silent_frame,
-                leading_silence: LeadingSilence::new(if self.connected_once {
-                    0
-                } else {
-                    self.leading_silence_limit_us
-                }),
-            }
-        } else if self.synthesize_silent_audio {
-            NetworkAudio::Silence(SilentAudio::new(&mut octx)?)
-        } else {
-            NetworkAudio::None
-        };
-
-        // Bound muxer interleave buffering unconditionally on live network sinks so delayed,
-        // early-ending (negative delay), muted, or sparse audio never stalls live video.
-        // SAFETY: `octx` is uniquely owned before `write_header_with`.
-        unsafe {
-            (*octx.as_mut_ptr()).max_interleave_delta = LIVE_MAX_INTERLEAVE_DELTA_US;
-        }
-
-        interrupt.arm(self.timeout);
-        let hdr_res = octx
-            .write_header_with(self.policy.muxer_options(self.color))
-            .map(|_| ());
-        interrupt.disarm();
-        if let Err(err) = hdr_res {
-            return Err(if interrupt.is_cancelled() {
-                EgressError::Cancelled
-            } else {
-                EgressError::Transport(err.to_string())
-            });
-        }
-
-        let video_time_base = octx
-            .stream(video_index)
-            .expect("video stream we just added")
-            .time_base();
-        match &mut audio {
-            NetworkAudio::Copy {
-                index, time_base, ..
-            } => {
-                *time_base = octx
-                    .stream(*index)
-                    .expect("audio stream we just added")
-                    .time_base();
-            }
-            NetworkAudio::Silence(silent) => {
-                silent.output_time_base = octx
-                    .stream(silent.stream_index)
-                    .expect("silent audio stream we just added")
-                    .time_base();
-            }
-            NetworkAudio::None => {}
-        }
-
-        self.connected_once = true;
-        self.active = Some(ActiveNetworkOutput {
-            octx,
-            interrupt,
-            video_index,
-            video_time_base,
-            audio,
-            header_written: true,
-        });
-        Ok(())
-    }
 
     fn write_video(
         &mut self,
-        packet: &mut ffmpeg::Packet,
+        packet: &mut OwnedPacket,
         src_tb: Rational,
         pts_us: i64,
         duration_us: i64,
+        discontinuity: bool,
+        timeout: Duration,
     ) -> Result<(), EgressError> {
-        let timeout = self.timeout;
         let active = self
             .active
             .as_mut()
@@ -908,41 +746,42 @@ impl PacketSink for NetworkSink {
         } = active.audio
             && leading_silence.is_pending()
         {
-            if active.interrupt.is_cancelled() {
-                return Err(EgressError::Cancelled);
+            if discontinuity {
+                leading_silence.cancel_pending();
+            } else {
+                if active.interrupt.is_cancelled() {
+                    return Err(EgressError::Cancelled);
+                }
+                let video_dts_us = packet
+                    .as_packet()
+                    .dts()
+                    .or_else(|| packet.as_packet().pts())
+                    .map_or(pts_us, |ts| ts.rescale(src_tb, Rational(1, 1_000_000)));
+                active.interrupt.arm(timeout);
+                let res = leading_silence.emit_up_to_video(
+                    template,
+                    index,
+                    time_base,
+                    video_dts_us,
+                    |mut silent| {
+                        write_packet_interleaved(&mut silent, &mut active.octx).map_err(|err| {
+                            classify_ffmpeg_error(err, active.interrupt.is_cancelled())
+                        })
+                    },
+                );
+                active.interrupt.disarm();
+                res?;
             }
-            let video_dts_us = packet
-                .dts()
-                .or_else(|| packet.pts())
-                .map_or(pts_us, |ts| ts.rescale(src_tb, Rational(1, 1_000_000)));
-            active.interrupt.arm(timeout);
-            let res = leading_silence.emit_up_to_video(
-                template,
-                index,
-                time_base,
-                video_dts_us,
-                |silent| {
-                    silent.write_interleaved(&mut active.octx).map_err(|err| {
-                        if active.interrupt.is_cancelled() {
-                            EgressError::Cancelled
-                        } else {
-                            EgressError::Transport(err.to_string())
-                        }
-                    })
-                },
-            );
-            active.interrupt.disarm();
-            res?;
         }
         let dst_tb = active.video_time_base;
         let video_index = active.video_index;
-        packet.set_stream(video_index);
-        packet.rescale_ts(src_tb, dst_tb);
-        if packet.duration() <= 0 {
-            packet.set_duration(duration_us.rescale(Rational(1, 1_000_000), dst_tb).max(1));
-        }
-        let video_pts = packet.pts().unwrap_or(0);
-        let video_dur = packet.duration();
+        let (video_pts, video_dur) =
+            packet.prepare_for_mux(video_index, src_tb, dst_tb, Some(duration_us));
+        let packet_end_us = video_pts
+            .saturating_add(video_dur.max(0))
+            .rescale(dst_tb, Rational(1, 1_000_000))
+            .max(pts_us.saturating_add(duration_us.max(0)));
+        active.last_video_end_us = active.last_video_end_us.max(packet_end_us);
         active.with_deadline(timeout, |octx| packet.write_interleaved(octx))?;
 
         if let NetworkAudio::Silence(ref mut silent) = active.audio {
@@ -950,7 +789,13 @@ impl PacketSink for NetworkSink {
                 return Err(EgressError::Cancelled);
             }
             active.interrupt.arm(timeout);
-            let res = silent.write_for_video(&mut active.octx, video_pts, video_dur, dst_tb);
+            let res = silent.write_for_video(
+                &mut active.octx,
+                video_pts,
+                video_dur,
+                dst_tb,
+                discontinuity,
+            );
             active.interrupt.disarm();
             if let Err(err) = res {
                 return Err(if active.interrupt.is_cancelled() {
@@ -965,11 +810,13 @@ impl PacketSink for NetworkSink {
 
     fn write_audio(
         &mut self,
-        packet: &mut ffmpeg::Packet,
+        packet: &mut OwnedPacket,
         src_tb: Rational,
+        muted_at_enqueue: bool,
+        discontinuity: bool,
+        timeout: Duration,
     ) -> Result<(), EgressError> {
-        let timeout = self.timeout;
-        let muted = self.audio_mute.is_live_muted();
+        let muted = muted_at_enqueue || self.audio_mute.is_live_muted();
         let active = self
             .active
             .as_mut()
@@ -983,9 +830,13 @@ impl PacketSink for NetworkSink {
         else {
             return Ok(());
         };
+        if discontinuity {
+            leading_silence.cancel_pending();
+        }
         let dst_dts = packet
+            .as_packet()
             .dts()
-            .or_else(|| packet.pts())
+            .or_else(|| packet.as_packet().pts())
             .unwrap_or(0)
             .rescale(src_tb, time_base);
         if let Some(template) = silent_frame {
@@ -999,14 +850,9 @@ impl PacketSink for NetworkSink {
                 time_base,
                 dst_dts,
                 false,
-                |silent| {
-                    silent.write_interleaved(&mut active.octx).map_err(|err| {
-                        if active.interrupt.is_cancelled() {
-                            EgressError::Cancelled
-                        } else {
-                            EgressError::Transport(err.to_string())
-                        }
-                    })
+                |mut silent| {
+                    write_packet_interleaved(&mut silent, &mut active.octx)
+                        .map_err(|err| classify_ffmpeg_error(err, active.interrupt.is_cancelled()))
                 },
             );
             active.interrupt.disarm();
@@ -1030,18 +876,223 @@ impl PacketSink for NetworkSink {
                     if res < 0 { Err(res.into()) } else { Ok(()) }
                 });
             };
-            let mut silent = template.make_packet_like(packet);
+            let mut silent = template.make_packet_like(packet.as_packet());
             silent.set_stream(index);
             silent.rescale_ts(src_tb, time_base);
-            return active.with_deadline(timeout, |octx| silent.write_interleaved(octx));
+            return active
+                .with_deadline(timeout, |octx| write_packet_interleaved(&mut silent, octx));
         }
-        packet.set_stream(index);
-        packet.rescale_ts(src_tb, time_base);
+        let _ = packet.prepare_for_mux(index, src_tb, time_base, None);
         active.with_deadline(timeout, |octx| packet.write_interleaved(octx))
     }
+}
 
-    fn flush(&mut self) -> Result<(), EgressError> {
-        let timeout = self.timeout;
+impl PacketSink for NetworkSink {
+    type Packet = FfmpegPacket;
+
+    fn connect(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+        // Close any previous broken session before opening a fresh one.
+        self.active = None;
+
+        let url_c = CString::new(self.url.as_str())
+            .map_err(|_| EgressError::InvalidConfig("output URL contains NUL".into()))?;
+        let muxer_c = CString::new(self.policy.muxer_name()).expect("static muxer name");
+        let timeout = control.network_timeout();
+        let interrupt = InterruptState::new(control.clone());
+        if interrupt.is_cancelled() {
+            return Err(EgressError::Cancelled);
+        }
+
+        // SAFETY: allocate unique output context, wrap immediately so failed setup releases it cleanly.
+        let octx = unsafe {
+            let mut raw = ptr::null_mut();
+            let res = sys::avformat_alloc_output_context2(
+                &mut raw,
+                ptr::null(),
+                muxer_c.as_ptr(),
+                url_c.as_ptr(),
+            );
+            if res < 0 {
+                return Err(classify_ffmpeg_code(res, interrupt.is_cancelled()));
+            }
+            let mut octx = format::context::Output::wrap(raw);
+            (*raw).interrupt_callback = sys::AVIOInterruptCB {
+                callback: Some(interrupt_cb),
+                opaque: Arc::as_ptr(&interrupt).cast_mut().cast(),
+            };
+
+            if (*(*raw).oformat).flags & sys::AVFMT_NOFILE == 0 {
+                let mut opts: *mut sys::AVDictionary = ptr::null_mut();
+                if self.url.starts_with("rtmps://") {
+                    let set_res =
+                        sys::av_dict_set(&mut opts, c"tls_verify".as_ptr(), c"1".as_ptr(), 0);
+                    if set_res < 0 {
+                        sys::av_dict_free(&mut opts);
+                        return Err(classify_ffmpeg_code(set_res, interrupt.is_cancelled()));
+                    }
+                }
+                interrupt.arm(timeout);
+                let open_res = sys::avio_open2(
+                    &mut (*raw).pb,
+                    url_c.as_ptr(),
+                    sys::AVIO_FLAG_WRITE,
+                    &(*raw).interrupt_callback,
+                    &mut opts,
+                );
+                interrupt.disarm();
+                sys::av_dict_free(&mut opts);
+                if open_res < 0 {
+                    return Err(classify_ffmpeg_code(open_res, interrupt.is_cancelled()));
+                }
+            }
+            let _ = octx.as_mut_ptr();
+            octx
+        };
+
+        // Wrap `octx` immediately in `ActiveNetworkOutput` (`header_written = false`) so
+        // any error during stream setup or `write_header` still drops `octx` with a bounded
+        // `interrupt` deadline rather than hanging inside `avio_closep`.
+        let mut active = ActiveNetworkOutput {
+            octx,
+            interrupt,
+            video_index: 0,
+            video_time_base: Rational(0, 1),
+            audio: NetworkAudio::None,
+            header_written: false,
+            last_video_end_us: 0,
+        };
+
+        active.video_index = {
+            let mut ost = active
+                .octx
+                .add_stream(ffmpeg::encoder::find(codec::Id::None))
+                .map_err(|e| classify_ffmpeg_error(e, active.interrupt.is_cancelled()))?;
+            ost.set_parameters(self.video_params.as_params().clone());
+            // SAFETY: newly added stream owns writable codec parameters.
+            unsafe {
+                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+            }
+            ost.set_rate(self.fps);
+            ost.set_avg_frame_rate(self.fps);
+            ost.index()
+        };
+        if self.apply_hvc1_tag {
+            apply_video_codec_tag(
+                &mut active.octx,
+                active.video_index,
+                self.video_params.as_params().id(),
+            );
+        }
+
+        active.audio = if let Some((ref params, tb)) = self.audio_params {
+            let mut ost = active
+                .octx
+                .add_stream(ffmpeg::encoder::find(codec::Id::None))
+                .map_err(|e| classify_ffmpeg_error(e, active.interrupt.is_cancelled()))?;
+            ost.set_parameters(params.as_params().clone());
+            ost.set_time_base(tb);
+            // SAFETY: newly added stream owns writable codec parameters.
+            unsafe {
+                (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+            }
+            let index = ost.index();
+            let silent_frame = SilentAudioFrame::for_params(params.as_params());
+            NetworkAudio::Copy {
+                index,
+                time_base: tb,
+                silent_frame,
+                leading_silence: LeadingSilence::new(if self.connected_once {
+                    0
+                } else {
+                    self.leading_silence_limit_us
+                }),
+            }
+        } else if self.synthesize_silent_audio {
+            NetworkAudio::Silence(SilentAudio::new(&mut active.octx)?)
+        } else {
+            NetworkAudio::None
+        };
+
+        // Bound muxer interleave buffering unconditionally on live network sinks so delayed,
+        // early-ending (negative delay), muted, or sparse audio never stalls live video.
+        // SAFETY: `active.octx` is uniquely owned before `write_header_with`.
+        unsafe {
+            (*active.octx.as_mut_ptr()).max_interleave_delta = LIVE_MAX_INTERLEAVE_DELTA_US;
+        }
+
+        active.with_deadline(timeout, |octx| {
+            octx.write_header_with(self.policy.muxer_options(self.color))
+                .map(|_| ())
+        })?;
+        active.header_written = true;
+
+        active.video_time_base = active
+            .octx
+            .stream(active.video_index)
+            .expect("video stream we just added")
+            .time_base();
+        match &mut active.audio {
+            NetworkAudio::Copy {
+                index, time_base, ..
+            } => {
+                *time_base = active
+                    .octx
+                    .stream(*index)
+                    .expect("audio stream we just added")
+                    .time_base();
+            }
+            NetworkAudio::Silence(silent) => {
+                silent.output_time_base = active
+                    .octx
+                    .stream(silent.stream_index)
+                    .expect("silent audio stream we just added")
+                    .time_base();
+            }
+            NetworkAudio::None => {}
+        }
+
+        self.connected_once = true;
+        self.active = Some(active);
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        packet: Self::Packet,
+        ctx: WriteContext,
+        control: &EgressControl,
+    ) -> Result<(), EgressError> {
+        let timeout = control.network_timeout();
+        match packet {
+            FfmpegPacket::Video {
+                mut packet,
+                src_tb,
+                pts_us,
+                duration_us,
+            } => self.write_video(
+                &mut packet,
+                src_tb,
+                pts_us,
+                duration_us,
+                ctx.discontinuity,
+                timeout,
+            ),
+            FfmpegPacket::Audio {
+                mut packet,
+                src_tb,
+                muted_at_enqueue,
+            } => self.write_audio(
+                &mut packet,
+                src_tb,
+                muted_at_enqueue,
+                ctx.discontinuity,
+                timeout,
+            ),
+        }
+    }
+
+    fn flush(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+        let timeout = control.network_timeout();
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -1064,11 +1115,12 @@ impl PacketSink for NetworkSink {
         })
     }
 
-    fn finish(&mut self, video_end_us: i64) -> Result<(), EgressError> {
-        let timeout = self.timeout;
+    fn finish(&mut self, control: &EgressControl) -> Result<(), EgressError> {
+        let timeout = control.network_timeout();
         let Some(mut active) = self.active.take() else {
             return Ok(());
         };
+        let video_end_us = active.last_video_end_us;
         if let NetworkAudio::Copy {
             index,
             time_base,
@@ -1083,14 +1135,9 @@ impl PacketSink for NetworkSink {
                 index,
                 time_base,
                 video_end_us,
-                |silent| {
-                    silent.write_interleaved(&mut active.octx).map_err(|err| {
-                        if active.interrupt.is_cancelled() {
-                            EgressError::Cancelled
-                        } else {
-                            EgressError::Transport(err.to_string())
-                        }
-                    })
+                |mut silent| {
+                    write_packet_interleaved(&mut silent, &mut active.octx)
+                        .map_err(|err| classify_ffmpeg_error(err, active.interrupt.is_cancelled()))
                 },
             );
             active.interrupt.disarm();
@@ -1140,14 +1187,14 @@ impl SilentAudio {
         let needs_global = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
         let mut ost = octx
             .add_stream(aac)
-            .map_err(|e| EgressError::Transport(e.to_string()))?;
+            .map_err(|e| classify_ffmpeg_error(e, false))?;
         let stream_index = ost.index();
 
         let sample_rate = 44_100u32;
         let mut enc = codec::context::Context::new_with_codec(aac)
             .encoder()
             .audio()
-            .map_err(|e| EgressError::Transport(e.to_string()))?;
+            .map_err(|e| classify_ffmpeg_error(e, false))?;
         enc.set_rate(sample_rate as i32);
         enc.set_format(ffmpeg::format::Sample::F32(
             ffmpeg::format::sample::Type::Planar,
@@ -1159,9 +1206,7 @@ impl SilentAudio {
             enc.set_flags(codec::Flags::GLOBAL_HEADER);
         }
         ost.set_parameters(&enc);
-        let encoder = enc
-            .open()
-            .map_err(|e| EgressError::Transport(e.to_string()))?;
+        let encoder = enc.open().map_err(|e| classify_ffmpeg_error(e, false))?;
         ost.set_parameters(&encoder);
 
         // SAFETY: `encoder` is a live opened audio codec context.
@@ -1195,12 +1240,19 @@ impl SilentAudio {
         start: i64,
         duration: i64,
         time_base: Rational,
+        discontinuity: bool,
     ) -> Result<(), EgressError> {
         let end = start.checked_add(duration).ok_or_else(|| {
             EgressError::InvalidConfig("stream video packet time overflow".into())
         })?;
+        let start_samples = start.rescale(time_base, (1, self.sample_rate as i32));
         if self.next_pts.is_none() {
-            self.next_pts = Some(start.rescale(time_base, (1, self.sample_rate as i32)));
+            self.next_pts = Some(start_samples);
+        } else if discontinuity
+            && let Some(next_pts) = self.next_pts
+            && start_samples > next_pts
+        {
+            self.next_pts = Some(start_samples);
         }
         self.write_up_to(octx, end, time_base)
     }
@@ -1219,7 +1271,7 @@ impl SilentAudio {
             self.frame.set_pts(Some(next_pts));
             self.encoder
                 .send_frame(&self.frame)
-                .map_err(|e| EgressError::Transport(e.to_string()))?;
+                .map_err(|e| classify_ffmpeg_error(e, false))?;
             next_pts += self.samples_per_frame as i64;
             self.next_pts = Some(next_pts);
             self.drain_packets(octx)?;
@@ -1235,7 +1287,7 @@ impl SilentAudio {
         self.write_up_to(octx, end_us, Rational(1, 1_000_000))?;
         self.encoder
             .send_eof()
-            .map_err(|e| EgressError::Transport(e.to_string()))?;
+            .map_err(|e| classify_ffmpeg_error(e, false))?;
         self.drain_packets(octx)
     }
 
@@ -1246,15 +1298,14 @@ impl SilentAudio {
                 Ok(()) => {
                     packet.set_stream(self.stream_index);
                     packet.rescale_ts(Rational(1, self.sample_rate as i32), self.output_time_base);
-                    packet
-                        .write_interleaved(octx)
-                        .map_err(|e| EgressError::Transport(e.to_string()))?;
+                    write_packet_interleaved(&mut packet, octx)
+                        .map_err(|e| classify_ffmpeg_error(e, false))?;
                 }
                 Err(ffmpeg::Error::Eof) => return Ok(()),
                 Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
                     return Ok(());
                 }
-                Err(err) => return Err(EgressError::Transport(err.to_string())),
+                Err(err) => return Err(classify_ffmpeg_error(err, false)),
             }
         }
     }
