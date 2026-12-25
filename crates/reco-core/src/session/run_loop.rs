@@ -1497,6 +1497,7 @@ impl Session {
         timing.sink_wait = render.sink_wait;
         timing.pacing_wait = render.pacing_wait;
         timing.output_delivered = render.output_delivered;
+        timing.skipped_render = render.skipped_render;
         timing.total += frame_t0.elapsed();
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);

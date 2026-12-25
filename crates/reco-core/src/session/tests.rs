@@ -5977,6 +5977,14 @@ struct MockCustomExecutor {
     viewport: ViewportSize,
     layout: StreamLayout,
     accepts_native: bool,
+    #[cfg(target_os = "linux")]
+    accepts_dmabuf: bool,
+    fail_render: bool,
+    on_render_gate: Option<(
+        usize,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     delivery: DeliveryFormat,
     support_rgba_stitch: bool,
     log: Arc<Mutex<MockCustomLog>>,
@@ -5990,6 +5998,10 @@ impl MockCustomExecutor {
             viewport: vp(W, H),
             layout: StreamLayout::separate(vec![(W, H); 2]),
             accepts_native,
+            #[cfg(target_os = "linux")]
+            accepts_dmabuf: false,
+            fail_render: false,
+            on_render_gate: None,
             delivery: DeliveryFormat::Nv12,
             support_rgba_stitch: false,
             log: Arc::clone(&log),
@@ -6035,14 +6047,81 @@ impl crate::stitch::CustomExecutor for MockCustomExecutor {
         pose: RenderPose,
         dims: (u32, u32),
         color: YuvColor,
-        format: PixelFormat,
-        out: &mut [u8],
+        target: crate::sink::DeliveryTarget<'_>,
     ) -> Result<(), StitchError> {
+        if self.fail_render {
+            return Err(StitchError::InvalidConfig("simulated render error".into()));
+        }
+        let format = target.pixel_format();
         let is_native = !frames.is_host();
-        let mut log = self.log.lock().unwrap();
-        let idx = log.rendered.len() as u8;
-        log.rendered.push((pose, dims, color, format, is_native));
-        out.fill(0x40u8.wrapping_add(idx));
+        let idx = {
+            let mut log = self.log.lock().unwrap();
+            let idx = log.rendered.len();
+            log.rendered.push((pose, dims, color, format, is_native));
+            idx
+        };
+        if let Some((target_idx, _, _)) = &self.on_render_gate
+            && *target_idx == idx
+            && let Some((_, entered, release)) = self.on_render_gate.take()
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        let fill = 0x40u8.wrapping_add(idx as u8);
+        let (w, h) = (dims.0 as usize, dims.1 as usize);
+        match target {
+            crate::sink::DeliveryTarget::Host(planes) => match planes {
+                crate::sink::HostOutputPlanesMut::Nv12 {
+                    y,
+                    y_stride,
+                    uv,
+                    uv_stride,
+                } => {
+                    for r in 0..h {
+                        y[r * y_stride..r * y_stride + w].fill(fill);
+                    }
+                    for r in 0..(h / 2) {
+                        uv[r * uv_stride..r * uv_stride + w].fill(fill);
+                    }
+                }
+                crate::sink::HostOutputPlanesMut::Yuv420p {
+                    y,
+                    y_stride,
+                    u,
+                    u_stride,
+                    v,
+                    v_stride,
+                } => {
+                    for r in 0..h {
+                        y[r * y_stride..r * y_stride + w].fill(fill);
+                    }
+                    for r in 0..(h / 2) {
+                        u[r * u_stride..r * u_stride + w / 2].fill(fill);
+                        v[r * v_stride..r * v_stride + w / 2].fill(fill);
+                    }
+                }
+                crate::sink::HostOutputPlanesMut::P010 {
+                    y,
+                    y_stride,
+                    uv,
+                    uv_stride,
+                } => {
+                    for r in 0..h {
+                        y[r * y_stride..r * y_stride + w * 2].fill(fill);
+                    }
+                    for r in 0..(h / 2) {
+                        uv[r * uv_stride..r * uv_stride + w * 2].fill(fill);
+                    }
+                }
+            },
+            #[cfg(target_os = "linux")]
+            crate::sink::DeliveryTarget::DmaBuf { info, buffer } => {
+                assert_eq!((info.width, info.height), dims);
+                if let Some(slot) = buffer.downcast_mut::<TestDmaSlot>() {
+                    slot.filled_tag = 0xCAFE;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -6067,6 +6146,11 @@ impl crate::stitch::CustomExecutor for MockCustomExecutor {
 
     fn accepts_native_frames(&self) -> bool {
         self.accepts_native
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepts_dmabuf_output(&self) -> bool {
+        self.accepts_dmabuf
     }
 
     fn delivery_format(&self) -> DeliveryFormat {
@@ -6456,4 +6540,857 @@ fn session_run_prewarms_coverage_before_first_frame_is_pulled() {
         .unwrap();
     assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
     assert!(!s_cancelled.has_coverage_error());
+}
+
+#[cfg(target_os = "linux")]
+struct TestDmaSlot {
+    slot_id: usize,
+    filled_tag: u32,
+    width: u32,
+    height: u32,
+    sample_format: crate::render::color::YuvSampleFormat,
+    y: crate::source::DmaBufPlane,
+    uv: crate::source::DmaBufPlane,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TestDmaSlot {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::sink::DmaBufOutputBuffer for TestDmaSlot {
+    fn info(&self) -> crate::source::DmaBufFrameInfo {
+        crate::source::DmaBufFrameInfo {
+            width: self.width,
+            height: self.height,
+            sample_format: self.sample_format,
+            y: self.y,
+            uv: self.uv,
+            origin: crate::source::DmaBufOrigin::External,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AcquireMode {
+    Valid,
+    Decline,
+    Error,
+    WrongDims,
+    WrongFormat,
+    ShortPlane,
+    #[cfg(target_os = "linux")]
+    WrongVariantDmaBuf,
+}
+
+struct StridedBuf {
+    dims: (u32, u32),
+    format: PixelFormat,
+    y: Vec<u8>,
+    y_stride: usize,
+    c1: Vec<u8>,
+    c1_stride: usize,
+    c2: Vec<u8>,
+    c2_stride: usize,
+    y_ptr: usize,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for StridedBuf {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl StridedBuf {
+    fn pack_active(&self) -> Vec<u8> {
+        let (w, h) = (self.dims.0 as usize, self.dims.1 as usize);
+        let mut out = Vec::new();
+        for r in 0..h {
+            out.extend_from_slice(&self.y[r * self.y_stride..r * self.y_stride + w]);
+            if r + 1 < h {
+                assert!(
+                    self.y[r * self.y_stride + w..(r + 1) * self.y_stride]
+                        .iter()
+                        .all(|&b| b == 0xA5)
+                );
+            }
+        }
+        match self.format {
+            PixelFormat::Nv12 => {
+                for r in 0..(h / 2) {
+                    out.extend_from_slice(&self.c1[r * self.c1_stride..r * self.c1_stride + w]);
+                    if r + 1 < h / 2 {
+                        assert!(
+                            self.c1[r * self.c1_stride + w..(r + 1) * self.c1_stride]
+                                .iter()
+                                .all(|&b| b == 0x5A)
+                        );
+                    }
+                }
+            }
+            PixelFormat::Yuv420p => {
+                for r in 0..(h / 2) {
+                    out.extend_from_slice(&self.c1[r * self.c1_stride..r * self.c1_stride + w / 2]);
+                }
+                for r in 0..(h / 2) {
+                    out.extend_from_slice(&self.c2[r * self.c2_stride..r * self.c2_stride + w / 2]);
+                }
+            }
+            _ => unreachable!(),
+        }
+        out
+    }
+}
+
+impl crate::sink::HostOutputBuffer for StridedBuf {
+    fn dims(&self) -> (u32, u32) {
+        self.dims
+    }
+    fn format(&self) -> PixelFormat {
+        self.format
+    }
+    fn planes_mut(&mut self) -> crate::sink::HostOutputPlanesMut<'_> {
+        match self.format {
+            PixelFormat::Nv12 => crate::sink::HostOutputPlanesMut::Nv12 {
+                y: &mut self.y,
+                y_stride: self.y_stride,
+                uv: &mut self.c1,
+                uv_stride: self.c1_stride,
+            },
+            PixelFormat::Yuv420p => crate::sink::HostOutputPlanesMut::Yuv420p {
+                y: &mut self.y,
+                y_stride: self.y_stride,
+                u: &mut self.c1,
+                u_stride: self.c1_stride,
+                v: &mut self.c2,
+                v_stride: self.c2_stride,
+            },
+            PixelFormat::P010 => crate::sink::HostOutputPlanesMut::P010 {
+                y: &mut self.y,
+                y_stride: self.y_stride,
+                uv: &mut self.c1,
+                uv_stride: self.c1_stride,
+            },
+            PixelFormat::Rgba8 => unreachable!(),
+        }
+    }
+}
+
+type SyncGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+struct StridedPool {
+    mode: AcquireMode,
+    ptrs: Mutex<Vec<usize>>,
+    dropped: Arc<AtomicUsize>,
+    closed: Mutex<bool>,
+    cv: std::sync::Condvar,
+    on_close: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    late_block_gate: Mutex<Option<SyncGate>>,
+}
+
+impl StridedPool {
+    fn new(mode: AcquireMode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            ptrs: Mutex::new(Vec::new()),
+            dropped: Arc::new(AtomicUsize::new(0)),
+            closed: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+            on_close: Mutex::new(None),
+            late_block_gate: Mutex::new(None),
+        })
+    }
+}
+
+impl crate::sink::OutputBufferPool for StridedPool {
+    fn acquire(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<Option<crate::sink::SinkBuffer>, SinkError> {
+        if !self.ptrs.lock().unwrap().is_empty()
+            && let Some((tx, rx)) = self.late_block_gate.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            let _ = rx.recv();
+            let mut closed = self.closed.lock().unwrap();
+            while !*closed {
+                closed = self.cv.wait(closed).unwrap();
+            }
+            return Err(SinkError::Consume {
+                frame_index: None,
+                reason: "pool closed".into(),
+            });
+        }
+        match self.mode {
+            AcquireMode::Decline => return Ok(None),
+            AcquireMode::Error => {
+                return Err(SinkError::Consume {
+                    frame_index: None,
+                    reason: "acquire failed".into(),
+                });
+            }
+            #[cfg(target_os = "linux")]
+            AcquireMode::WrongVariantDmaBuf => {
+                let plane = crate::source::DmaBufPlane {
+                    fd: -1,
+                    offset: 0,
+                    pitch: u64::from(width),
+                    object_size: 0,
+                    tiling: crate::source::DmaBufTiling::Linear,
+                };
+                return Ok(Some(crate::sink::SinkBuffer::DmaBuf(Box::new(
+                    TestDmaSlot {
+                        slot_id: 0,
+                        filled_tag: 0,
+                        width,
+                        height,
+                        sample_format: crate::render::color::YuvSampleFormat::Unorm8,
+                        y: plane,
+                        uv: plane,
+                        dropped: Arc::clone(&self.dropped),
+                    },
+                ))));
+            }
+            _ => {}
+        }
+        let (w, h) = (width as usize, height as usize);
+        let dims = if matches!(self.mode, AcquireMode::WrongDims) {
+            (width + 4, height)
+        } else {
+            (width, height)
+        };
+        let fmt = if matches!(self.mode, AcquireMode::WrongFormat) {
+            if format == PixelFormat::Nv12 {
+                PixelFormat::Yuv420p
+            } else {
+                PixelFormat::Nv12
+            }
+        } else {
+            format
+        };
+        let (ys, c1s, c2s) = match fmt {
+            PixelFormat::Yuv420p => (w + 16, w / 2 + 8, w / 2 + 12),
+            _ => (w + 16, w + 16, 0),
+        };
+        let y_len = (h - 1) * ys + w - usize::from(matches!(self.mode, AcquireMode::ShortPlane));
+        let mut y = vec![0xA5u8; y_len];
+        let y_ptr = y.as_mut_ptr() as usize;
+        let (c1, c2) = match fmt {
+            PixelFormat::Yuv420p => (
+                vec![0x5Au8; (h / 2 - 1) * c1s + w / 2],
+                vec![0x3Cu8; (h / 2 - 1) * c2s + w / 2],
+            ),
+            _ => (vec![0x5Au8; (h / 2 - 1) * c1s + w], Vec::new()),
+        };
+        self.ptrs.lock().unwrap().push(y_ptr);
+        Ok(Some(crate::sink::SinkBuffer::Host(Box::new(StridedBuf {
+            dims,
+            format: fmt,
+            y,
+            y_stride: ys,
+            c1,
+            c1_stride: c1s,
+            c2,
+            c2_stride: c2s,
+            y_ptr,
+            dropped: Arc::clone(&self.dropped),
+        }))))
+    }
+
+    fn close(&self) {
+        *self.closed.lock().unwrap() = true;
+        self.cv.notify_all();
+        if let Some(tx) = self.on_close.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+type BufLog = Arc<Mutex<Vec<(usize, (u32, u32), PixelFormat, Vec<u8>, Option<i64>)>>>;
+
+struct PooledHostSink {
+    prefer_yuv420p: bool,
+    pool: Arc<StridedPool>,
+    direct: BufLog,
+    fallback: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail_direct: bool,
+    on_fail_gate: Option<SyncGate>,
+    assert_drained_on_finish: bool,
+    on_finish: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl PooledHostSink {
+    fn new(
+        pool: Arc<StridedPool>,
+        prefer_yuv420p: bool,
+    ) -> (Self, BufLog, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let (direct, fallback) = (BufLog::default(), Arc::new(Mutex::new(Vec::new())));
+        let sink = Self {
+            prefer_yuv420p,
+            pool,
+            direct: Arc::clone(&direct),
+            fallback: Arc::clone(&fallback),
+            fail_direct: false,
+            on_fail_gate: None,
+            assert_drained_on_finish: false,
+            on_finish: None,
+        };
+        (sink, direct, fallback)
+    }
+}
+
+impl OutputSink for PooledHostSink {
+    fn name(&self) -> &str {
+        "pooled-host"
+    }
+    fn wants(&self) -> SinkInput {
+        SinkInput::CpuBytes(PixelFormat::Nv12)
+    }
+    fn prefers_yuv420p(&self) -> bool {
+        self.prefer_yuv420p
+    }
+    fn buffer_pool(&self) -> Option<Arc<dyn crate::sink::OutputBufferPool>> {
+        Some(Arc::clone(&self.pool) as Arc<dyn crate::sink::OutputBufferPool>)
+    }
+    fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+        self.fallback.lock().unwrap().push(frame.data.to_vec());
+        Ok(())
+    }
+    fn consume_buffer(&mut self, frame: crate::sink::OutputBufferFrame) -> Result<(), SinkError> {
+        if self.fail_direct {
+            if let Some((entered, release)) = self.on_fail_gate.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            return Err(SinkError::Consume {
+                frame_index: Some(0),
+                reason: "consume_buffer failed".into(),
+            });
+        }
+        let buf = frame
+            .buffer
+            .into_host::<StridedBuf>()
+            .ok()
+            .expect("StridedBuf");
+        let packed = buf.pack_active();
+        self.direct.lock().unwrap().push((
+            buf.y_ptr,
+            (frame.width, frame.height),
+            frame.format,
+            packed,
+            frame.pts_us,
+        ));
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), SinkError> {
+        if self.assert_drained_on_finish {
+            let acquired = self.pool.ptrs.lock().unwrap().len();
+            assert_eq!(
+                self.pool.dropped.load(Ordering::Relaxed),
+                acquired,
+                "all queued SinkBuffers must be dropped before finish() runs"
+            );
+        }
+        if let Some(tx) = self.on_finish.take() {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn sink_owned_host_buffer_zero_copy_inline_threaded_and_resize() {
+    let frame = yuv_frame(&[72, 164], true);
+    let pose = rp(0.05, -0.02, 70.0);
+
+    for (prefer_yuv420p, options) in [
+        (false, SinkOptions::inline_lossy()),
+        (true, SinkOptions::inline_lossy()),
+        (false, SinkOptions::threaded(2)),
+        (true, SinkOptions::threaded(2)),
+    ] {
+        // Reference packed bytes via fallback path (`AcquireMode::Decline`).
+        let mut ref_s = cpu_session(stereo_cal());
+        ref_s.set_constrained_look(false);
+        let (ref_sink, _, ref_fb) =
+            PooledHostSink::new(StridedPool::new(AcquireMode::Decline), prefer_yuv420p);
+        ref_s
+            .add_sink(Box::new(ref_sink), SinkOptions::inline_lossy())
+            .unwrap();
+        ref_s.render_frame(&frame, pose, Some(100)).unwrap();
+        ref_s.finish().unwrap();
+        let ref_bytes = ref_fb.lock().unwrap()[0].clone();
+
+        // Zero-copy strided path + live resize.
+        let mut s = cpu_session(stereo_cal());
+        s.set_constrained_look(false);
+        let pool = StridedPool::new(AcquireMode::Valid);
+        let (sink, direct, fb) = PooledHostSink::new(Arc::clone(&pool), prefer_yuv420p);
+        s.add_sink(Box::new(sink), options).unwrap();
+        s.render_frame(&frame, pose, Some(100)).unwrap();
+        assert_eq!(s.resize(64, 32), Some((64, 32)));
+        s.render_frame(&frame, pose, Some(200)).unwrap();
+        s.finish().unwrap();
+
+        assert!(fb.lock().unwrap().is_empty());
+        let got = direct.lock().unwrap();
+        let ptrs = pool.ptrs.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0, got[0].1, got[0].4), (ptrs[0], (W, H), Some(100)));
+        assert_eq!(got[0].3, ref_bytes);
+        assert_eq!(
+            (got[1].0, got[1].1, got[1].4),
+            (ptrs[1], (64, 32), Some(200))
+        );
+        assert_eq!(pool.dropped.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn sink_owned_host_buffer_multisink_promotion_and_error_cleanup() {
+    let frame = yuv_frame(&[80, 140], true);
+    let pose = RenderPose::default();
+
+    // 1. Multi-sink fan-out renders once via shared delivery_pool; detaching the 2nd sink
+    //    promotes the sole remaining sink automatically to zero-copy consume_buffer().
+    let (mock, log) = MockCustomExecutor::new(false);
+    let mut s = Session::with_executor(Executor::Custom(Box::new(mock)));
+    s.set_constrained_look(false);
+    let (pooled, direct, fb) = PooledHostSink::new(StridedPool::new(AcquireMode::Valid), false);
+    s.add_sink(Box::new(pooled), SinkOptions::inline_lossy())
+        .unwrap();
+    let (mut second, _, _) = TestSink::new("second");
+    second.fail_on = Some(1);
+    s.add_sink(Box::new(second), SinkOptions::inline_lossy())
+        .unwrap();
+
+    for i in 0..3 {
+        s.render_frame(&frame, pose, Some(i)).unwrap();
+    }
+    s.finish().unwrap();
+    assert_eq!(log.lock().unwrap().rendered.len(), 3);
+    assert_eq!(fb.lock().unwrap().len(), 2);
+    assert_eq!(direct.lock().unwrap().len(), 1);
+
+    // 2. Render error drops the acquired SinkBuffer immediately without calling consume_buffer.
+    let (mut fail_exec, _) = MockCustomExecutor::new(false);
+    fail_exec.fail_render = true;
+    let mut s_err = Session::with_executor(Executor::Custom(Box::new(fail_exec)));
+    s_err.set_constrained_look(false);
+    let err_pool = StridedPool::new(AcquireMode::Valid);
+    let (err_sink, err_direct, _) = PooledHostSink::new(Arc::clone(&err_pool), false);
+    s_err
+        .add_sink(Box::new(err_sink), SinkOptions::inline_lossy())
+        .unwrap();
+    assert!(matches!(
+        s_err.render_frame(&frame, pose, Some(0)),
+        Err(SessionError::Executor(_))
+    ));
+    assert_eq!(err_pool.dropped.load(Ordering::Relaxed), 1);
+    assert!(err_direct.lock().unwrap().is_empty());
+
+    // 3. Invalid buffers and acquire errors drop the buffer and obey Abort / Detach policies.
+    let bad_modes = [
+        AcquireMode::Error,
+        AcquireMode::WrongDims,
+        AcquireMode::WrongFormat,
+        AcquireMode::ShortPlane,
+        #[cfg(target_os = "linux")]
+        AcquireMode::WrongVariantDmaBuf,
+    ];
+    for mode in bad_modes {
+        for policy in [SinkErrorPolicy::Abort, SinkErrorPolicy::Detach] {
+            let mut s = cpu_session(stereo_cal());
+            s.set_constrained_look(false);
+            let pool = StridedPool::new(mode);
+            let (sink, direct, _) = PooledHostSink::new(Arc::clone(&pool), false);
+            s.add_sink(
+                Box::new(sink),
+                SinkOptions {
+                    delivery: SinkDelivery::Inline,
+                    on_error: policy,
+                },
+            )
+            .unwrap();
+            let res = s.render_frame(&frame, pose, Some(0));
+            assert_eq!(res.is_err(), policy == SinkErrorPolicy::Abort);
+            assert!(direct.lock().unwrap().is_empty());
+            if !matches!(mode, AcquireMode::Error) {
+                assert_eq!(pool.dropped.load(Ordering::Relaxed), 1);
+            }
+            if policy == SinkErrorPolicy::Detach {
+                assert!(!s.has_sinks());
+                let snap = s.telemetry_snapshot();
+                assert_eq!(snap.sinks[0].frames_submitted, 0);
+                assert_eq!(snap.sinks[0].frames_dropped, 1);
+                let report = s.export_report();
+                assert_eq!(report.frames_rendered, 0);
+                assert_eq!(report.first_output_ms, None);
+            }
+        }
+    }
+
+    let assert_consume_failed = |err: SessionError| {
+        assert!(
+            matches!(
+                err,
+                SessionError::Sink(SinkError::Consume {
+                    frame_index: Some(0),
+                    ref reason,
+                }) if reason == "consume_buffer failed"
+            ),
+            "expected exact SinkError::Consume, got {err:?}"
+        );
+    };
+    let make_failing_sink = |pool: &Arc<StridedPool>| {
+        let (mut sink, _, _) = PooledHostSink::new(Arc::clone(pool), false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        sink.fail_direct = true;
+        sink.on_fail_gate = Some((entered_tx, release_rx));
+        sink.assert_drained_on_finish = true;
+        sink.on_finish = Some(finish_tx);
+        (sink, entered_rx, release_tx, finish_rx)
+    };
+
+    // 4. Threaded consume_buffer failure releases all queued SinkBuffers BEFORE finish() runs,
+    //    and dead threaded worker short-circuits acquire_buffer cleanly without panic.
+    let mut s_dead = cpu_session(stereo_cal());
+    s_dead.set_constrained_look(false);
+    let dead_pool = StridedPool::new(AcquireMode::Valid);
+    let (dead_sink, entered_rx, release_tx, finish_rx) = make_failing_sink(&dead_pool);
+    s_dead
+        .add_sink(Box::new(dead_sink), SinkOptions::threaded(2))
+        .unwrap();
+    s_dead.render_frame(&frame, pose, Some(0)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    s_dead.render_frame(&frame, pose, Some(1)).unwrap();
+    release_tx.send(()).unwrap();
+    finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_consume_failed(s_dead.render_frame(&frame, pose, Some(2)).unwrap_err());
+    let _ = s_dead.finish();
+    assert_eq!(dead_pool.ptrs.lock().unwrap().len(), 2);
+    assert_eq!(dead_pool.dropped.load(Ordering::Relaxed), 2);
+
+    // 5. Worker failure while a producer render holds an acquired SinkBuffer must wait for
+    //    that in-flight buffer to drop BEFORE `sink.finish()` runs (no race or deadlock).
+    let (mut gate_exec, _) = MockCustomExecutor::new(false);
+    let (render_entered_tx, render_entered_rx) = std::sync::mpsc::channel();
+    let (render_release_tx, render_release_rx) = std::sync::mpsc::channel();
+    gate_exec.on_render_gate = Some((2, render_entered_tx, render_release_rx));
+    let mut s_inflight = Session::with_executor(Executor::Custom(Box::new(gate_exec)));
+    s_inflight.set_constrained_look(false);
+    let inflight_pool = StridedPool::new(AcquireMode::Valid);
+    let (pool_closed_tx, pool_closed_rx) = std::sync::mpsc::channel();
+    *inflight_pool.on_close.lock().unwrap() = Some(pool_closed_tx);
+    let inflight_dropped = Arc::clone(&inflight_pool.dropped);
+    let (inflight_sink, fail_entered_rx, fail_release_tx, inflight_finish_rx) =
+        make_failing_sink(&inflight_pool);
+    s_inflight
+        .add_sink(Box::new(inflight_sink), SinkOptions::threaded(2))
+        .unwrap();
+    s_inflight.render_frame(&frame, pose, Some(0)).unwrap();
+    fail_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    s_inflight.render_frame(&frame, pose, Some(1)).unwrap();
+    let coord = std::thread::spawn(move || {
+        render_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        fail_release_tx.send(()).unwrap();
+        pool_closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(inflight_dropped.load(Ordering::Acquire), 2);
+        assert!(
+            inflight_finish_rx.try_recv().is_err(),
+            "sink.finish() must not run while producer still owns an acquired buffer"
+        );
+        render_release_tx.send(()).unwrap();
+        inflight_finish_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+    });
+    assert_consume_failed(s_inflight.render_frame(&frame, pose, Some(2)).unwrap_err());
+    coord.join().unwrap();
+    let _ = s_inflight.finish();
+    assert_eq!(inflight_pool.ptrs.lock().unwrap().len(), 3);
+    assert_eq!(inflight_pool.dropped.load(Ordering::Relaxed), 3);
+
+    // 6. Late/blocked acquire() racing worker shutdown: pool.close() latches closed state so
+    //    acquire() returns Err(cancelled) without deadlocking, and Session surfaces the original
+    //    worker SinkError::Consume instead of the secondary cancellation error.
+    let (acq_entered_tx, acq_entered_rx) = std::sync::mpsc::channel();
+    let (acq_release_tx, acq_release_rx) = std::sync::mpsc::channel();
+    let (late_closed_tx, late_closed_rx) = std::sync::mpsc::channel();
+    let late_pool = StridedPool::new(AcquireMode::Valid);
+    *late_pool.late_block_gate.lock().unwrap() = Some((acq_entered_tx, acq_release_rx));
+    *late_pool.on_close.lock().unwrap() = Some(late_closed_tx);
+    let (late_sink, w_entered_rx, w_release_tx, _) = make_failing_sink(&late_pool);
+    let mut s_late = cpu_session(stereo_cal());
+    s_late.set_constrained_look(false);
+    s_late
+        .add_sink(Box::new(late_sink), SinkOptions::threaded(2))
+        .unwrap();
+    s_late.render_frame(&frame, pose, Some(0)).unwrap();
+    w_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let late_coord = std::thread::spawn(move || {
+        acq_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        w_release_tx.send(()).unwrap();
+        late_closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        acq_release_tx.send(()).unwrap();
+    });
+    assert_consume_failed(s_late.render_frame(&frame, pose, Some(1)).unwrap_err());
+    late_coord.join().unwrap();
+    let _ = s_late.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sink_owned_dmabuf_output_validation_handoff_and_mixed_fanout() {
+    use crate::render::color::YuvSampleFormat;
+    use crate::sink::{OutputBufferFrame, OutputBufferPool, SinkBuffer};
+    use crate::source::{DmaBufPlane, DmaBufTiling};
+
+    struct TestDmaPool {
+        next_slot: AtomicUsize,
+        dropped: Arc<AtomicUsize>,
+        return_none: bool,
+    }
+    impl OutputBufferPool for TestDmaPool {
+        fn acquire(
+            &self,
+            width: u32,
+            height: u32,
+            format: PixelFormat,
+        ) -> Result<Option<SinkBuffer>, SinkError> {
+            if self.return_none {
+                return Ok(None);
+            }
+            let slot_id = self.next_slot.fetch_add(1, Ordering::Relaxed);
+            let sample_format = if format == PixelFormat::P010 {
+                YuvSampleFormat::P010
+            } else {
+                YuvSampleFormat::Unorm8
+            };
+            let bps = if sample_format == YuvSampleFormat::P010 {
+                2u64
+            } else {
+                1u64
+            };
+            let pitch = u64::from(width) * bps + 16;
+            let plane = |fd, rows| DmaBufPlane {
+                fd,
+                offset: 0,
+                pitch,
+                object_size: (u64::from(rows) - 1) * pitch + u64::from(width) * bps,
+                tiling: DmaBufTiling::Linear,
+            };
+            Ok(Some(SinkBuffer::DmaBuf(Box::new(TestDmaSlot {
+                slot_id,
+                filled_tag: 0,
+                width,
+                height,
+                sample_format,
+                y: plane(100 + slot_id as i32, height),
+                uv: plane(200 + slot_id as i32, height / 2),
+                dropped: Arc::clone(&self.dropped),
+            }))))
+        }
+    }
+
+    type DmaReceived = Arc<Mutex<Vec<(usize, u32, Option<i64>)>>>;
+    struct TestDmaSink {
+        delivery: DeliveryFormat,
+        expected: Option<(u32, u32)>,
+        pool: Option<Arc<TestDmaPool>>,
+        received: DmaReceived,
+    }
+    impl OutputSink for TestDmaSink {
+        fn name(&self) -> &str {
+            "dma-sink"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::DmaBuf(self.delivery)
+        }
+        fn expected_dims(&self) -> Option<(u32, u32)> {
+            self.expected
+        }
+        fn buffer_pool(&self) -> Option<Arc<dyn OutputBufferPool>> {
+            self.pool
+                .as_ref()
+                .map(|p| Arc::clone(p) as Arc<dyn OutputBufferPool>)
+        }
+        fn consume_buffer(&mut self, frame: OutputBufferFrame) -> Result<(), SinkError> {
+            let slot = frame
+                .buffer
+                .into_dmabuf::<TestDmaSlot>()
+                .ok()
+                .expect("TestDmaSlot");
+            self.received
+                .lock()
+                .unwrap()
+                .push((slot.slot_id, slot.filled_tag, frame.pts_us));
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let make_pool = |return_none| {
+        Arc::new(TestDmaPool {
+            next_slot: AtomicUsize::new(0),
+            dropped: Arc::new(AtomicUsize::new(0)),
+            return_none,
+        })
+    };
+    let make_sink = |delivery, expected, pool| {
+        Box::new(TestDmaSink {
+            delivery,
+            expected,
+            pool,
+            received: DmaReceived::default(),
+        })
+    };
+
+    // 1. add_sink rejections: CpuExecutor, non-DMA-BUF CustomExecutor, missing pool, format/dims mismatch.
+    assert!(matches!(
+        cpu_session(stereo_cal()).add_sink(
+            make_sink(DeliveryFormat::Nv12, None, Some(make_pool(false))),
+            SinkOptions::inline_lossy()
+        ),
+        Err(SessionError::Config(_))
+    ));
+    let (mock_no, _) = MockCustomExecutor::new(false);
+    assert!(matches!(
+        Session::with_executor(Executor::Custom(Box::new(mock_no))).add_sink(
+            make_sink(DeliveryFormat::Nv12, None, Some(make_pool(false))),
+            SinkOptions::inline_lossy()
+        ),
+        Err(SessionError::Config(_))
+    ));
+    let (mut mock_yes, _) = MockCustomExecutor::new(false);
+    mock_yes.accepts_dmabuf = true;
+    let mut s_check = Session::with_executor(Executor::Custom(Box::new(mock_yes)));
+    assert!(matches!(
+        s_check.add_sink(
+            make_sink(DeliveryFormat::Nv12, None, None),
+            SinkOptions::inline_lossy()
+        ),
+        Err(SessionError::Config(_))
+    ));
+    assert!(matches!(
+        s_check.add_sink(
+            make_sink(DeliveryFormat::P010, None, Some(make_pool(false))),
+            SinkOptions::inline_lossy()
+        ),
+        Err(SessionError::Config(_))
+    ));
+    assert!(matches!(
+        s_check.add_sink(
+            make_sink(
+                DeliveryFormat::Nv12,
+                Some((W * 2, H)),
+                Some(make_pool(false))
+            ),
+            SinkOptions::inline_lossy()
+        ),
+        Err(SessionError::Config(_))
+    ));
+
+    // 2. Inline/Threaded DMA-BUF handoff (Nv12 & P010) + downcast tag verification.
+    for (delivery, options) in [
+        (DeliveryFormat::Nv12, SinkOptions::inline_lossy()),
+        (DeliveryFormat::Nv12, SinkOptions::threaded(2)),
+        (DeliveryFormat::P010, SinkOptions::threaded(2)),
+    ] {
+        let (mut mock, _) = MockCustomExecutor::new(false);
+        mock.accepts_dmabuf = true;
+        mock.delivery = delivery;
+        let mut s = Session::with_executor(Executor::Custom(Box::new(mock)));
+        s.set_constrained_look(false);
+        let pool = make_pool(false);
+        let recv = DmaReceived::default();
+        s.add_sink(
+            Box::new(TestDmaSink {
+                delivery,
+                expected: Some((W, H)),
+                pool: Some(Arc::clone(&pool)),
+                received: Arc::clone(&recv),
+            }),
+            options,
+        )
+        .unwrap();
+        run_all(
+            &mut s,
+            vec![
+                sf(yuv_frame(&[40, 80], true), Some(0), None),
+                sf(yuv_frame(&[50, 90], true), Some(33_333), None),
+            ],
+        )
+        .unwrap();
+        s.finish().unwrap();
+        assert_eq!(
+            recv.lock().unwrap().as_slice(),
+            &[(0, 0xCAFE, Some(0)), (1, 0xCAFE, Some(33_333))]
+        );
+        assert_eq!(pool.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    // 3. Mixed DMA-BUF + CpuBytes fan-out and Ok(None) DMA-BUF rejection.
+    let (mut mock_mix, log_mix) = MockCustomExecutor::new(false);
+    mock_mix.accepts_dmabuf = true;
+    let mut s_mix = Session::with_executor(Executor::Custom(Box::new(mock_mix)));
+    s_mix.set_constrained_look(false);
+    let dma_recv = DmaReceived::default();
+    s_mix
+        .add_sink(
+            Box::new(TestDmaSink {
+                delivery: DeliveryFormat::Nv12,
+                expected: None,
+                pool: Some(make_pool(false)),
+                received: Arc::clone(&dma_recv),
+            }),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let (cpu_cap, _) = attach_sink(&mut s_mix, "snapshot", SinkOptions::inline_lossy());
+    s_mix
+        .render_frame(&yuv_frame(&[60, 70], true), RenderPose::default(), Some(55))
+        .unwrap();
+    s_mix.finish().unwrap();
+    assert_eq!(log_mix.lock().unwrap().rendered.len(), 2);
+    assert_eq!(
+        (
+            dma_recv.lock().unwrap().len(),
+            cpu_cap.lock().unwrap().len()
+        ),
+        (1, 1)
+    );
+
+    let (mut mock_none, _) = MockCustomExecutor::new(false);
+    mock_none.accepts_dmabuf = true;
+    let mut s_none = Session::with_executor(Executor::Custom(Box::new(mock_none)));
+    s_none.set_constrained_look(false);
+    s_none
+        .add_sink(
+            make_sink(DeliveryFormat::Nv12, None, Some(make_pool(true))),
+            SinkOptions {
+                delivery: SinkDelivery::Inline,
+                on_error: SinkErrorPolicy::Abort,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        s_none.render_frame(&yuv_frame(&[60, 70], true), RenderPose::default(), Some(0)),
+        Err(SessionError::Sink(_))
+    ));
 }

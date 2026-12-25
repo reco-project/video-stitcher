@@ -335,6 +335,8 @@ pub(crate) struct FrameTiming {
     pub(crate) total: Duration,
     /// `true` when this frame produced a completed output handoff (false while GPU delivery ring is priming).
     pub(crate) output_delivered: bool,
+    /// `true` when the executor was not invoked (e.g. sole sink detached during buffer acquisition).
+    pub(crate) skipped_render: bool,
 }
 
 impl FrameTiming {
@@ -516,7 +518,7 @@ struct FrameRecord {
     missed_deadline: bool,
 }
 
-/// Full-run per-stage timing breakdown over every rendered frame in the session.
+/// Full-run per-stage timing breakdown over every processed frame in the session.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ExportStageTimings {
     /// Time waiting in `FrameSource::next_frame`.
@@ -525,7 +527,7 @@ pub struct ExportStageTimings {
     pub upload: StageTimingStats,
     /// Per-invocation detection latency (`samples == detection_invocations`).
     pub detection_per_invocation: StageTimingStats,
-    /// Amortized detection time per rendered output frame (ms).
+    /// Amortized detection time per processed frame (ms).
     pub detection_amortized_ms: f64,
     /// Tracking, panning, and coverage resolution.
     pub tracking: StageTimingStats,
@@ -597,7 +599,7 @@ pub struct ExportReport {
     pub schema_version: u32,
     /// Total frames acquired from the source (or directly rendered without a source).
     pub frames_acquired: u64,
-    /// Total output frames rendered and timed through the pipeline.
+    /// Total output frames rendered by the executor.
     pub frames_rendered: u64,
     /// Acquired frames buffered in lookahead that were discarded before rendering (e.g. frame limit / cancel).
     pub frames_discarded_lookahead: u64,
@@ -607,15 +609,15 @@ pub struct ExportReport {
     pub frames_consumed: u64,
     /// Total frames dropped across all sinks.
     pub frames_dropped: u64,
-    /// Number of rendered frames on which the detector ran.
+    /// Number of processed frames on which the detector ran.
     pub detection_invocations: u64,
     /// Configured detection interval (`1` = every frame).
     pub detection_interval: u64,
-    /// Sum of mapped detections across rendered frames.
+    /// Sum of mapped detections across processed frames.
     pub total_detections: u64,
-    /// Mean mapped detections per rendered output frame.
+    /// Mean mapped detections per processed frame.
     pub detections_per_frame: f64,
-    /// Percentage of rendered frames with an active ball track.
+    /// Percentage of processed frames with an active ball track.
     pub ball_presence_pct: f64,
     /// Active frame-processing loop wall time (ms).
     pub run_ms: f64,
@@ -689,6 +691,7 @@ pub struct ExportReport {
 #[derive(Default)]
 struct CumulativeStats {
     frames_acquired: u64,
+    frames_rendered: u64,
     frames_discarded_lookahead: u64,
     detection_interval: u64,
     first_output_anchor: Option<Instant>,
@@ -1009,6 +1012,9 @@ impl TelemetryCollector {
             .first_output_anchor
             .get_or_insert(session_start);
         self.frame_count += 1;
+        if !timing.skipped_render {
+            self.cumulative.frames_rendered += 1;
+        }
         if timing.output_delivered {
             self.record_output_delivered_at(at);
         }
@@ -1340,8 +1346,9 @@ impl TelemetryCollector {
         gpu_timestamps: Option<GpuTimestampReport>,
     ) -> ExportReport {
         let c = &self.cumulative;
-        let frames_rendered = self.frame_count;
-        let frames_acquired = c.frames_acquired.max(frames_rendered);
+        let frames_processed = self.frame_count;
+        let frames_rendered = c.frames_rendered;
+        let frames_acquired = c.frames_acquired.max(frames_processed);
 
         let retired_realtime_encode_over_budget = c.retired_realtime_encode_over_budget
             || retired_current_wave.iter().any(|(_, over)| *over);
@@ -1360,7 +1367,9 @@ impl TelemetryCollector {
             source_wait: s[0].to_stats(),
             upload: s[1].to_stats(),
             detection_per_invocation: c.detection_invocations.to_stats(),
-            detection_amortized_ms: c.detection_sum_ns as f64 / frames_rendered.max(1) as f64 / 1e6,
+            detection_amortized_ms: c.detection_sum_ns as f64
+                / frames_processed.max(1) as f64
+                / 1e6,
             tracking: s[2].to_stats(),
             stitch: s[3].to_stats(),
             readback: s[4].to_stats(),
@@ -1470,9 +1479,9 @@ impl TelemetryCollector {
             any_issue || total_dropped > 0 || realtime_over_budget,
         );
 
-        let replay_amortized_ms = c.replay.sum_ns as f64 / frames_rendered.max(1) as f64 / 1e6;
+        let replay_amortized_ms = c.replay.sum_ns as f64 / frames_processed.max(1) as f64 / 1e6;
         let bottleneck = classify_bottleneck_evidence(&BottleneckInputs {
-            frames: frames_rendered,
+            frames: frames_processed,
             stage_ms: [
                 stages.source_wait.mean_ms,
                 stages.upload.mean_ms,
@@ -1491,8 +1500,8 @@ impl TelemetryCollector {
             avg_effective_total_ms: stages.effective_total.mean_ms,
             encode_worker_ms: active_enc_ms,
             has_sink_backpressure: active_bp_stalls > 0,
-            backpressure_stall_ratio: if frames_rendered > 0 {
-                active_bp_stalls as f64 / frames_rendered as f64
+            backpressure_stall_ratio: if frames_processed > 0 {
+                active_bp_stalls as f64 / frames_processed as f64
             } else {
                 0.0
             },
@@ -1503,8 +1512,8 @@ impl TelemetryCollector {
             source_cadence_loss,
         });
 
-        let inv = if frames_rendered > 0 {
-            1.0 / frames_rendered as f64
+        let inv = if frames_processed > 0 {
+            1.0 / frames_processed as f64
         } else {
             0.0
         };

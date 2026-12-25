@@ -167,14 +167,17 @@ fn convert_rgba_stripe_to_nv12(
     }
 }
 
-/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into NV12.
+/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into strided NV12.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_rgb_stripe_to_nv12(
     rgb: &[u8],
     width: usize,
     rows: usize,
     color: YuvColor,
     y_plane: &mut [u8],
+    y_stride: usize,
     uv_plane: &mut [u8],
+    uv_stride: usize,
 ) {
     debug_assert!(width >= 2 && width.is_multiple_of(2) && rows.is_multiple_of(2));
     let enc = FoldedYuvEncode::new(color);
@@ -184,8 +187,10 @@ pub(crate) fn pack_rgb_stripe_to_nv12(
         let r1 = r0 + 1;
         let src0 = &rgb[r0 * row_bytes..(r0 + 1) * row_bytes];
         let src1 = &rgb[r1 * row_bytes..(r1 + 1) * row_bytes];
-        let (y0, y1) = y_plane[r0 * width..(r1 + 1) * width].split_at_mut(width);
-        let uv = &mut uv_plane[pair * width..(pair + 1) * width];
+        let (head, tail) = y_plane[r0 * y_stride..].split_at_mut(y_stride);
+        let (y0, y1) = (&mut head[..width], &mut tail[..width]);
+        let uv_off = pair * uv_stride;
+        let uv = &mut uv_plane[uv_off..uv_off + width];
 
         for col in 0..width {
             let i = col * 3;
@@ -236,15 +241,19 @@ pub(crate) fn pack_rgb_stripe_to_nv12(
     }
 }
 
-/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into planar YUV420P.
+/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into strided planar YUV420P.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_rgb_stripe_to_yuv420p(
     rgb: &[u8],
     width: usize,
     rows: usize,
     color: YuvColor,
     y_plane: &mut [u8],
+    y_stride: usize,
     u_plane: &mut [u8],
+    u_stride: usize,
     v_plane: &mut [u8],
+    v_stride: usize,
 ) {
     debug_assert!(width >= 2 && width.is_multiple_of(2) && rows.is_multiple_of(2));
     let enc = FoldedYuvEncode::new(color);
@@ -255,9 +264,12 @@ pub(crate) fn pack_rgb_stripe_to_yuv420p(
         let r1 = r0 + 1;
         let src0 = &rgb[r0 * row_bytes..(r0 + 1) * row_bytes];
         let src1 = &rgb[r1 * row_bytes..(r1 + 1) * row_bytes];
-        let (y0, y1) = y_plane[r0 * width..(r1 + 1) * width].split_at_mut(width);
-        let u_row = &mut u_plane[pair * cw..(pair + 1) * cw];
-        let v_row = &mut v_plane[pair * cw..(pair + 1) * cw];
+        let (head, tail) = y_plane[r0 * y_stride..].split_at_mut(y_stride);
+        let (y0, y1) = (&mut head[..width], &mut tail[..width]);
+        let u_off = pair * u_stride;
+        let v_off = pair * v_stride;
+        let u_row = &mut u_plane[u_off..u_off + cw];
+        let v_row = &mut v_plane[v_off..v_off + cw];
 
         for col in 0..width {
             let i = col * 3;
@@ -503,8 +515,43 @@ mod tests {
 
         let mut nv_from_rgb = vec![0u8; w * h * 3 / 2];
         let (ry, ruv) = nv_from_rgb.split_at_mut(w * h);
-        pack_rgb_stripe_to_nv12(&rgb, w, h, YuvColor::default(), ry, ruv);
+        pack_rgb_stripe_to_nv12(&rgb, w, h, YuvColor::default(), ry, w, ruv, w);
         assert_eq!(nv_from_rgb, seq);
+
+        // Strided NV12 without trailing padding after the final row matches packed pixels
+        // and leaves padding bytes untouched.
+        let (ys, uvs) = (w + 13, w + 7);
+        let mut sy_pad = vec![0xA5u8; (h - 1) * ys + w];
+        let mut suv_pad = vec![0x5Au8; (h / 2 - 1) * uvs + w];
+        pack_rgb_stripe_to_nv12(
+            &rgb,
+            w,
+            h,
+            YuvColor::default(),
+            &mut sy_pad,
+            ys,
+            &mut suv_pad,
+            uvs,
+        );
+        for r in 0..h {
+            assert_eq!(&sy_pad[r * ys..r * ys + w], &seq[r * w..(r + 1) * w]);
+            if r + 1 < h {
+                assert!(sy_pad[r * ys + w..(r + 1) * ys].iter().all(|&b| b == 0xA5));
+            }
+        }
+        for r in 0..(h / 2) {
+            assert_eq!(
+                &suv_pad[r * uvs..r * uvs + w],
+                &seq[w * h + r * w..w * h + (r + 1) * w]
+            );
+            if r + 1 < h / 2 {
+                assert!(
+                    suv_pad[r * uvs + w..(r + 1) * uvs]
+                        .iter()
+                        .all(|&b| b == 0x5A)
+                );
+            }
+        }
 
         let mut y_p = vec![0u8; w * h];
         let mut u_p = vec![0u8; w * h / 4];
@@ -515,8 +562,11 @@ mod tests {
             h,
             YuvColor::default(),
             &mut y_p,
+            w,
             &mut u_p,
+            w / 2,
             &mut v_p,
+            w / 2,
         );
         assert_eq!(y_p, &seq[..w * h]);
         for i in 0..(w * h / 4) {

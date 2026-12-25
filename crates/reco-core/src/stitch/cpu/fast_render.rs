@@ -15,6 +15,7 @@ use crate::projection::camera_rig::RigEval;
 use crate::render::color::{YuvColor, YuvSampleFormat};
 use crate::render::nv12_cpu::{pack_rgb_stripe_to_nv12, pack_rgb_stripe_to_yuv420p};
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
+use crate::sink::HostOutputPlanesMut;
 
 use super::CpuRenderQuality;
 use super::fast_color::{ColorMatchRgb, FastYuvToRgb, PreparedOutputColor};
@@ -36,13 +37,6 @@ const RGSS_OFFSETS: [(f64, f64); 4] = [
     (-0.125, 0.375),
     (0.375, 0.125),
 ];
-
-/// Output 4:2:0 pixel layout written by the fast CPU renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FastOutputLayout {
-    Nv12,
-    Yuv420p,
-}
 
 /// Borrowed host source planes across all physical streams for one frame.
 #[derive(Clone, Copy)]
@@ -1975,23 +1969,35 @@ unsafe fn sample_nv12_uv_row16_avx2(
 }
 
 enum ChromaStripe<'a> {
-    Nv12(&'a mut [u8]),
-    Yuv420p { u: &'a mut [u8], v: &'a mut [u8] },
+    Nv12 {
+        uv: &'a mut [u8],
+        uv_stride: usize,
+    },
+    Yuv420p {
+        u: &'a mut [u8],
+        u_stride: usize,
+        v: &'a mut [u8],
+        v_stride: usize,
+    },
 }
 
 impl ChromaStripe<'_> {
     #[inline]
-    fn write_uv(&mut self, cy: usize, cx: usize, out_w: usize, u_val: u8, v_val: u8) {
+    fn write_uv(&mut self, cy: usize, cx: usize, u_val: u8, v_val: u8) {
         match self {
-            Self::Nv12(uv) => {
-                let off = cy * out_w + cx * 2;
+            Self::Nv12 { uv, uv_stride } => {
+                let off = cy * *uv_stride + cx * 2;
                 uv[off] = u_val;
                 uv[off + 1] = v_val;
             }
-            Self::Yuv420p { u, v } => {
-                let off = cy * (out_w / 2) + cx;
-                u[off] = u_val;
-                v[off] = v_val;
+            Self::Yuv420p {
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
+                u[cy * *u_stride + cx] = u_val;
+                v[cy * *v_stride + cx] = v_val;
             }
         }
     }
@@ -2002,42 +2008,52 @@ impl ChromaStripe<'_> {
         cy: usize,
         cx0: usize,
         cw: usize,
-        out_w: usize,
         u_vals: &[u8; 8],
         v_vals: &[u8; 8],
     ) {
         match self {
-            Self::Nv12(uv) => {
-                let off = cy * out_w + cx0 * 2;
+            Self::Nv12 { uv, uv_stride } => {
+                let off = cy * *uv_stride + cx0 * 2;
                 let dst = &mut uv[off..off + cw * 2];
                 for c in 0..cw {
                     dst[c * 2] = u_vals[c];
                     dst[c * 2 + 1] = v_vals[c];
                 }
             }
-            Self::Yuv420p { u, v } => {
-                let off = cy * (out_w / 2) + cx0;
-                u[off..off + cw].copy_from_slice(&u_vals[..cw]);
-                v[off..off + cw].copy_from_slice(&v_vals[..cw]);
+            Self::Yuv420p {
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
+                let u_off = cy * *u_stride + cx0;
+                let v_off = cy * *v_stride + cx0;
+                u[u_off..u_off + cw].copy_from_slice(&u_vals[..cw]);
+                v[v_off..v_off + cw].copy_from_slice(&v_vals[..cw]);
             }
         }
     }
 
     #[inline]
-    fn fill_rect_neutral(&mut self, cy0: usize, cx0: usize, cw: usize, ch: usize, out_w: usize) {
+    fn fill_rect_neutral(&mut self, cy0: usize, cx0: usize, cw: usize, ch: usize) {
         match self {
-            Self::Nv12(uv) => {
+            Self::Nv12 { uv, uv_stride } => {
                 for r in 0..ch {
-                    let off = (cy0 + r) * out_w + cx0 * 2;
+                    let off = (cy0 + r) * *uv_stride + cx0 * 2;
                     uv[off..off + cw * 2].fill(128);
                 }
             }
-            Self::Yuv420p { u, v } => {
-                let stride = out_w / 2;
+            Self::Yuv420p {
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
                 for r in 0..ch {
-                    let off = (cy0 + r) * stride + cx0;
-                    u[off..off + cw].fill(128);
-                    v[off..off + cw].fill(128);
+                    let u_off = (cy0 + r) * *u_stride + cx0;
+                    let v_off = (cy0 + r) * *v_stride + cx0;
+                    u[u_off..u_off + cw].fill(128);
+                    v[v_off..v_off + cw].fill(128);
                 }
             }
         }
@@ -2047,6 +2063,7 @@ impl ChromaStripe<'_> {
 struct StripeOut<'a> {
     y0: u32,
     sh: u32,
+    y_stride: usize,
     y_plane: &'a mut [u8],
     chroma: ChromaStripe<'a>,
 }
@@ -2070,7 +2087,7 @@ thread_local! {
     static STRIPE_RGB: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Render one frame directly into a pre-sized `NV12` or planar `YUV420P` output slice.
+/// Render one frame directly into strided `NV12` or planar `YUV420P` output planes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_frame_delivery(
     geom: &FrameGeometry<'_>,
@@ -2079,16 +2096,12 @@ pub(crate) fn render_frame_delivery(
     delivery_color: YuvColor,
     output_color: &PreparedOutputColor,
     color_matches: Option<&[ColorMatchRgb]>,
-    layout: FastOutputLayout,
     quality: CpuRenderQuality,
     cached_stripes: Option<&[Vec<TileLeaf>]>,
     pool: Option<&mut CpuWorkerPool>,
-    out: &mut [u8],
+    out: HostOutputPlanesMut<'_>,
 ) {
     let (out_w, out_h) = (geom.delivery_w as usize, geom.delivery_h as usize);
-    let y_len = out_w * out_h;
-    let uv_len = y_len / 2;
-    debug_assert_eq!(out.len(), y_len + uv_len);
     if out_w == 0 || out_h == 0 {
         return;
     }
@@ -2130,45 +2143,65 @@ pub(crate) fn render_frame_delivery(
     };
 
     let stripe_h = TILE_SIZE as usize;
-    let (y_all, c_all) = out.split_at_mut(y_len);
-    let mut stripes: Vec<StripeOut<'_>> = Vec::with_capacity(out_h.div_ceil(stripe_h));
+    let stripe_count_total = out_h.div_ceil(stripe_h);
+    let mut stripes: Vec<StripeOut<'_>> = Vec::with_capacity(stripe_count_total);
 
-    match layout {
-        FastOutputLayout::Nv12 => {
-            for (idx, (yb, uvb)) in y_all
-                .chunks_mut(stripe_h * out_w)
-                .zip(c_all.chunks_mut((stripe_h / 2) * out_w))
+    match out {
+        HostOutputPlanesMut::Nv12 {
+            y,
+            y_stride,
+            uv,
+            uv_stride,
+        } => {
+            for (idx, (yb, uvb)) in y
+                .chunks_mut(stripe_h.saturating_mul(y_stride))
+                .zip(uv.chunks_mut((stripe_h / 2).saturating_mul(uv_stride)))
+                .take(stripe_count_total)
                 .enumerate()
             {
                 let y0 = (idx * stripe_h) as u32;
-                let sh = (yb.len() / out_w) as u32;
+                let sh = (out_h - idx * stripe_h).min(stripe_h) as u32;
                 stripes.push(StripeOut {
                     y0,
                     sh,
+                    y_stride,
                     y_plane: yb,
-                    chroma: ChromaStripe::Nv12(uvb),
+                    chroma: ChromaStripe::Nv12 { uv: uvb, uv_stride },
                 });
             }
         }
-        FastOutputLayout::Yuv420p => {
-            let cw = out_w / 2;
-            let (u_all, v_all) = c_all.split_at_mut(y_len / 4);
-            for (idx, ((yb, ub), vb)) in y_all
-                .chunks_mut(stripe_h * out_w)
-                .zip(u_all.chunks_mut((stripe_h / 2) * cw))
-                .zip(v_all.chunks_mut((stripe_h / 2) * cw))
+        HostOutputPlanesMut::Yuv420p {
+            y,
+            y_stride,
+            u,
+            u_stride,
+            v,
+            v_stride,
+        } => {
+            for (idx, ((yb, ub), vb)) in y
+                .chunks_mut(stripe_h.saturating_mul(y_stride))
+                .zip(u.chunks_mut((stripe_h / 2).saturating_mul(u_stride)))
+                .zip(v.chunks_mut((stripe_h / 2).saturating_mul(v_stride)))
+                .take(stripe_count_total)
                 .enumerate()
             {
                 let y0 = (idx * stripe_h) as u32;
-                let sh = (yb.len() / out_w) as u32;
+                let sh = (out_h - idx * stripe_h).min(stripe_h) as u32;
                 stripes.push(StripeOut {
                     y0,
                     sh,
+                    y_stride,
                     y_plane: yb,
-                    chroma: ChromaStripe::Yuv420p { u: ub, v: vb },
+                    chroma: ChromaStripe::Yuv420p {
+                        u: ub,
+                        u_stride,
+                        v: vb,
+                        v_stride,
+                    },
                 });
             }
         }
+        _ => unreachable!("CPU delivery validated as Nv12 or Yuv420p"),
     }
 
     let stripe_count = stripes.len();
@@ -2250,25 +2283,35 @@ fn render_stripe_tiles(ctx: &RenderContext<'_>, tiles: &[TileLeaf], stripe: &mut
             render_tile_rgb(ctx, tile, stripe.y0, out_w, rgb_slice);
         }
         match &mut stripe.chroma {
-            ChromaStripe::Nv12(uv) => {
+            ChromaStripe::Nv12 { uv, uv_stride } => {
                 pack_rgb_stripe_to_nv12(
                     rgb_slice,
                     out_w,
                     sh,
                     ctx.delivery_color,
                     stripe.y_plane,
+                    stripe.y_stride,
                     uv,
+                    *uv_stride,
                 );
             }
-            ChromaStripe::Yuv420p { u, v } => {
+            ChromaStripe::Yuv420p {
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
                 pack_rgb_stripe_to_yuv420p(
                     rgb_slice,
                     out_w,
                     sh,
                     ctx.delivery_color,
                     stripe.y_plane,
+                    stripe.y_stride,
                     u,
+                    *u_stride,
                     v,
+                    *v_stride,
                 );
             }
         }
@@ -2340,7 +2383,6 @@ fn fixup_tile_left_chroma_col(
     tile_is_uncovered: bool,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
     let local_y0 = (y0 - stripe.y0) as usize;
     let cx = (x0 as usize) / 2;
     let (dx_ndc, dy_ndc) = (
@@ -2383,9 +2425,7 @@ fn fixup_tile_left_chroma_col(
             as u8;
         let cv = (128.5 + c_sc * (cr_r * avg[0] + cr_g * avg[1] + cr_b * avg[2])).clamp(0.0, 255.0)
             as u8;
-        stripe
-            .chroma
-            .write_uv((local_y0 + r0) / 2, cx, out_w, cu, cv);
+        stripe.chroma.write_uv((local_y0 + r0) / 2, cx, cu, cv);
     }
 }
 
@@ -2529,7 +2569,7 @@ fn render_tile_direct_yuv(
     active_seam_slot: &mut Option<usize>,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     match tile {
         TileLeaf::Uncovered { x0, y0, w, h } => {
             *active_slot = None;
@@ -2539,12 +2579,12 @@ fn render_tile_direct_yuv(
             let x0_idx = x0_u as usize;
             let (w_idx, h_idx) = (w_u as usize, h_u as usize);
             for r in 0..h_idx {
-                let off = (local_y0 + r) * out_w + x0_idx;
+                let off = (local_y0 + r) * out_y_stride + x0_idx;
                 stripe.y_plane[off..off + w_idx].fill(black_y);
             }
             stripe
                 .chroma
-                .fill_rect_neutral(local_y0 / 2, x0_idx / 2, w_idx / 2, h_idx / 2, out_w);
+                .fill_rect_neutral(local_y0 / 2, x0_idx / 2, w_idx / 2, h_idx / 2);
             if x0_u > 0 && !same_left {
                 fixup_tile_left_chroma_col(ctx, x0_u, y0_u, h_u, true, stripe);
             }
@@ -2737,7 +2777,7 @@ fn render_single_direct_1tap(
     halo_out: &mut PrevRightHalo,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let x0_u = x0 as usize;
     let (w_u, h_u) = (w as usize, h as usize);
@@ -2779,7 +2819,7 @@ fn render_single_direct_1tap(
             && max_y1 < luma_box[3];
 
         // Emit row r0 luma and collect SIMD row-wide `(ymin, ymax)`.
-        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0_off = (local_y0 + r0) * out_y_stride + x0_u;
         let (y0_min, y0_max) = {
             let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
             if interior0 {
@@ -2799,7 +2839,7 @@ fn render_single_direct_1tap(
         };
 
         // Emit row r1 luma and collect SIMD row-wide `(ymin, ymax)`.
-        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1_off = (local_y0 + r1) * out_y_stride + x0_u;
         let (y1_min, y1_max) = {
             let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
             if interior1 {
@@ -3004,9 +3044,7 @@ fn render_single_direct_1tap(
                 prev_cb = r_cb;
                 prev_cr = r_cr;
             }
-            stripe
-                .chroma
-                .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+            stripe.chroma.write_uv_row(cy, cx0, cw, &u_row, &v_row);
             continue;
         }
 
@@ -3083,11 +3121,11 @@ fn render_single_direct_1tap(
                     .clamp(0.0, 255.0) as u8;
                 let cv = (128.5 + c_sc * (cr_r * avg[0] + cr_g * avg[1] + cr_b * avg[2]))
                     .clamp(0.0, 255.0) as u8;
-                stripe.chroma.write_uv(cy, cx0 + c, out_w, cu, cv);
+                stripe.chroma.write_uv(cy, cx0 + c, cu, cv);
             } else {
                 let out_cb = ((prev_cb + 2 * c_cb + r_cb + 4) >> 3) as u8;
                 let out_cr = ((prev_cr + 2 * c_cr + r_cr + 4) >> 3) as u8;
-                stripe.chroma.write_uv(cy, cx0 + c, out_w, out_cb, out_cr);
+                stripe.chroma.write_uv(cy, cx0 + c, out_cb, out_cr);
             }
             prev_cb = r_cb;
             prev_cr = r_cr;
@@ -3317,7 +3355,7 @@ fn render_single_direct_rgss(
     halo_out: &mut PrevRightHalo,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let x0_u = x0 as usize;
     let (w_u, h_u) = (w as usize, h as usize);
@@ -3399,7 +3437,7 @@ fn render_single_direct_rgss(
         let rtaps0 = stencil_row_rgss_taps(stencil, w_u, h_u, r0);
         let rtaps1 = stencil_row_rgss_taps(stencil, w_u, h_u, r1);
 
-        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0_off = (local_y0 + r0) * out_y_stride + x0_u;
         let (y0_min, y0_max) = {
             let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
             match rtaps0 {
@@ -3449,7 +3487,7 @@ fn render_single_direct_rgss(
             }
         };
 
-        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1_off = (local_y0 + r1) * out_y_stride + x0_u;
         let (y1_min, y1_max) = {
             let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
             match rtaps1 {
@@ -3683,9 +3721,7 @@ fn render_single_direct_rgss(
                 prev_cb = r_cb;
                 prev_cr = r_cr;
             }
-            stripe
-                .chroma
-                .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+            stripe.chroma.write_uv_row(cy, cx0, cw, &u_row, &v_row);
             continue;
         }
 
@@ -3742,7 +3778,7 @@ fn render_single_direct_rgss(
                 .clamp(0.0, 255.0) as u8;
             let cv = (128.5 + c_sc * (cr_r * avg[0] + cr_g * avg[1] + cr_b * avg[2]))
                 .clamp(0.0, 255.0) as u8;
-            stripe.chroma.write_uv(cy, cx0 + c, out_w, cu, cv);
+            stripe.chroma.write_uv(cy, cx0 + c, cu, cv);
         }
     }
 }
@@ -3767,7 +3803,7 @@ fn render_seam2_direct(
     let GeometryKind::Rig(rig) = &ctx.geom.kind else {
         unreachable!("Seam2 only emitted for CameraRig");
     };
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let x0_u = x0 as usize;
     let (w_u, h_u) = (w as usize, h as usize);
@@ -3831,7 +3867,7 @@ fn render_seam2_direct(
         let mut l1_max_r0 = [0i32; 16];
         let mut w1_r0 = [0i32; 16];
         let y_row0 = &mut stripe.y_plane
-            [(local_y0 + r0) * out_w + x0_u..(local_y0 + r0) * out_w + x0_u + w_u];
+            [(local_y0 + r0) * out_y_stride + x0_u..(local_y0 + r0) * out_y_stride + x0_u + w_u];
         for i in 0..w_u {
             let delta = eval_quad_1d(d0_row0, dm_row0, d1_row0, i as f64 * inv_wm1);
             let w1 = (rig.smoothstep_weight1(delta) * 256.0 + 0.5) as i32;
@@ -3868,7 +3904,7 @@ fn render_seam2_direct(
         let mut l1_max_r1 = [0i32; 16];
         let mut w1_r1 = [0i32; 16];
         let y_row1 = &mut stripe.y_plane
-            [(local_y0 + r1) * out_w + x0_u..(local_y0 + r1) * out_w + x0_u + w_u];
+            [(local_y0 + r1) * out_y_stride + x0_u..(local_y0 + r1) * out_y_stride + x0_u + w_u];
         for i in 0..w_u {
             let delta = eval_quad_1d(d0_row1, dm_row1, d1_row1, i as f64 * inv_wm1);
             let w1 = (rig.smoothstep_weight1(delta) * 256.0 + 0.5) as i32;
@@ -3902,8 +3938,8 @@ fn render_seam2_direct(
         let cy = (local_y0 + r0) / 2;
         let cx0 = x0_u / 2;
         let src_full = ctx.delivery_color.full_range;
-        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
-        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row0_off = (local_y0 + r0) * out_y_stride + x0_u;
+        let y_row1_off = (local_y0 + r1) * out_y_stride + x0_u;
 
         // Compute blended chroma and per-camera chroma excursions for EVERY column `0..w_u`
         // (both even and odd) across both rows `r0` and `r1` so direct seam output applies the
@@ -4383,13 +4419,13 @@ fn render_seam2_direct(
                     .clamp(0.0, 255.0) as u8;
                 let cv = (128.5 + c_sc * (cr_r * avg[0] + cr_g * avg[1] + cr_b * avg[2]))
                     .clamp(0.0, 255.0) as u8;
-                stripe.chroma.write_uv(cy, cx0 + c, out_w, cu, cv);
+                stripe.chroma.write_uv(cy, cx0 + c, cu, cv);
                 continue;
             }
 
             let out_cb = ((l_cb + 2 * cb_px[col] + cb_px[col + 1] + 4) >> 3) as u8;
             let out_cr = ((l_cr + 2 * cr_px[col] + cr_px[col + 1] + 4) >> 3) as u8;
-            stripe.chroma.write_uv(cy, cx0 + c, out_w, out_cb, out_cr);
+            stripe.chroma.write_uv(cy, cx0 + c, out_cb, out_cr);
         }
     }
 }
@@ -4402,7 +4438,7 @@ fn render_exact_direct(
     h: u32,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let (dx_ndc, dy_ndc) = (
         0.5 / f64::from(ctx.geom.viewport.width),
@@ -4426,8 +4462,8 @@ fn render_exact_direct(
         let x_left = x0.saturating_sub(1);
         row0_rgb[0] = eval_exact_pixel_rgb(ctx, x_left, py0, dx_ndc, dy_ndc);
         row1_rgb[0] = eval_exact_pixel_rgb(ctx, x_left, py1, dx_ndc, dy_ndc);
-        let y_row0_off = (local_y0 + r0) * out_w + (x0 as usize);
-        let y_row1_off = (local_y0 + r1) * out_w + (x0 as usize);
+        let y_row0_off = (local_y0 + r0) * out_y_stride + (x0 as usize);
+        let y_row1_off = (local_y0 + r1) * out_y_stride + (x0 as usize);
         for i in 0..w_u {
             let px = x0 + i as u32;
             let c0 = eval_exact_pixel_rgb(ctx, px, py0, dx_ndc, dy_ndc);
@@ -4457,7 +4493,7 @@ fn render_exact_direct(
                 .clamp(0.0, 255.0) as u8;
             let v = (128.5 + c_sc * (cr_r * avg[0] + cr_g * avg[1] + cr_b * avg[2]))
                 .clamp(0.0, 255.0) as u8;
-            stripe.chroma.write_uv(cy, cx0 + c, out_w, u, v);
+            stripe.chroma.write_uv(cy, cx0 + c, u, v);
         }
     }
 }
@@ -5040,19 +5076,19 @@ fn render_tile_fast_realtime(
     tile: &TileLeaf,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     match tile {
         TileLeaf::Uncovered { x0, y0, w, h } => {
             let local_y0 = (*y0 - stripe.y0) as usize;
             let x0_idx = *x0 as usize;
             let (w_idx, h_idx) = (*w as usize, *h as usize);
             for r in 0..h_idx {
-                let off = (local_y0 + r) * out_w + x0_idx;
+                let off = (local_y0 + r) * out_y_stride + x0_idx;
                 stripe.y_plane[off..off + w_idx].fill(black_y);
             }
             stripe
                 .chroma
-                .fill_rect_neutral(local_y0 / 2, x0_idx / 2, w_idx / 2, h_idx / 2, out_w);
+                .fill_rect_neutral(local_y0 / 2, x0_idx / 2, w_idx / 2, h_idx / 2);
         }
         TileLeaf::SingleCam {
             x0,
@@ -5098,7 +5134,7 @@ fn render_single_fast_realtime(
     stencil: &[[f64; 2]; 9],
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let x0_u = x0 as usize;
     let (w_u, h_u) = (w as usize, h as usize);
@@ -5138,7 +5174,7 @@ fn render_single_fast_realtime(
             && min_y1 >= luma_box[1]
             && max_y1 < luma_box[3];
 
-        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0_off = (local_y0 + r0) * out_y_stride + x0_u;
         let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
         if interior0 {
             sample_y_interior_fast_batch_u8(y_src, y_stride, &xs0, &ys0, w_u, y_row0, ctx.use_avx2);
@@ -5151,7 +5187,7 @@ fn render_single_fast_realtime(
             }
         }
 
-        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1_off = (local_y0 + r1) * out_y_stride + x0_u;
         let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
         if interior1 {
             sample_y_interior_fast_batch_u8(y_src, y_stride, &xs1, &ys1, w_u, y_row1, ctx.use_avx2);
@@ -5213,9 +5249,7 @@ fn render_single_fast_realtime(
         }
 
         let cy = (local_y0 + r0) / 2;
-        stripe
-            .chroma
-            .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+        stripe.chroma.write_uv_row(cy, cx0, cw, &u_row, &v_row);
     }
 }
 
@@ -5236,7 +5270,7 @@ fn render_seam2_fast_realtime(
     let GeometryKind::Rig(rig) = &ctx.geom.kind else {
         unreachable!("Seam2 only emitted for CameraRig");
     };
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let x0_u = x0 as usize;
     let (w_u, h_u) = (w as usize, h as usize);
@@ -5284,7 +5318,7 @@ fn render_seam2_fast_realtime(
         let dm_row1 = eval_quad_1d(sdelta[1], sdelta[4], sdelta[7], ty1);
         let d1_row1 = eval_quad_1d(sdelta[2], sdelta[5], sdelta[8], ty1);
 
-        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0_off = (local_y0 + r0) * out_y_stride + x0_u;
         let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
         for i in 0..w_u {
             let delta = eval_quad_1d(d0_row0, dm_row0, d1_row0, i as f64 * inv_wm1);
@@ -5302,7 +5336,7 @@ fn render_seam2_fast_realtime(
             y_row0[i] = y_val as u8;
         }
 
-        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1_off = (local_y0 + r1) * out_y_stride + x0_u;
         let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
         for i in 0..w_u {
             let delta = eval_quad_1d(d0_row1, dm_row1, d1_row1, i as f64 * inv_wm1);
@@ -5364,9 +5398,7 @@ fn render_seam2_fast_realtime(
         }
 
         let cy = (local_y0 + r0) / 2;
-        stripe
-            .chroma
-            .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+        stripe.chroma.write_uv_row(cy, cx0, cw, &u_row, &v_row);
     }
 }
 
@@ -5505,7 +5537,7 @@ fn render_exact_fast_realtime(
     h: u32,
     stripe: &mut StripeOut<'_>,
 ) {
-    let out_w = ctx.geom.delivery_w as usize;
+    let out_y_stride = stripe.y_stride;
     let local_y0 = (y0 - stripe.y0) as usize;
     let w_u = w as usize;
     let h_u = h as usize;
@@ -5518,8 +5550,8 @@ fn render_exact_fast_realtime(
         let py1 = y0 + r1 as u32;
         let fy0 = f64::from(py0);
         let fy1 = f64::from(py1);
-        let y_row0_off = (local_y0 + r0) * out_w + (x0 as usize);
-        let y_row1_off = (local_y0 + r1) * out_w + (x0 as usize);
+        let y_row0_off = (local_y0 + r0) * out_y_stride + (x0 as usize);
+        let y_row1_off = (local_y0 + r1) * out_y_stride + (x0 as usize);
         for i in 0..w_u {
             let fx = f64::from(x0 + i as u32);
             stripe.y_plane[y_row0_off + i] = eval_exact_point_y_1tap(ctx, black_y, fx, fy0);
@@ -5530,7 +5562,7 @@ fn render_exact_fast_realtime(
         for c in 0..(w_u / 2) {
             let fx = f64::from(x0 + (c as u32) * 2);
             let (u, v) = eval_exact_point_uv_1tap(ctx, fx, fy_mid);
-            stripe.chroma.write_uv(cy, cx0 + c, out_w, u, v);
+            stripe.chroma.write_uv(cy, cx0 + c, u, v);
         }
     }
 }

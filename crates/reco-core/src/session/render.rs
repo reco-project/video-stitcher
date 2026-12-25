@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "gpu")]
 use super::sinks::SubmitTiming;
 use super::{Session, SessionError};
 use crate::geometry::RenderPose;
@@ -15,9 +14,50 @@ use crate::render::color::effective_delivery_matrix;
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 #[cfg(feature = "gpu")]
 use crate::render::renderer::InputFormat;
+use crate::sink::{
+    DeliveryTarget, HostOutputPlanesMut, OutputBufferFrame, PixelFormat, SinkBuffer,
+};
 use crate::source::FrameSet;
 use crate::stitch::Executor;
 use crate::telemetry::FrameTiming;
+
+fn add_submit_timing(dst: &mut SubmitTiming, src: SubmitTiming) {
+    dst.work += src.work;
+    dst.wait += src.wait;
+    dst.pacing_wait += src.pacing_wait;
+}
+
+fn delivery_color_for_format(
+    mut base: crate::render::color::YuvColor,
+    format: PixelFormat,
+) -> crate::render::color::YuvColor {
+    base.samples = if format == PixelFormat::P010 {
+        crate::render::color::YuvSampleFormat::P010
+    } else {
+        crate::render::color::YuvSampleFormat::Unorm8
+    };
+    base
+}
+
+fn render_host_planes(
+    executor: &mut Executor,
+    frame: &FrameSet,
+    pose: RenderPose,
+    dims: (u32, u32),
+    color: crate::render::color::YuvColor,
+    planes: HostOutputPlanesMut<'_>,
+) -> Result<Duration, SessionError> {
+    let t0 = Instant::now();
+    match executor {
+        Executor::Cpu(cpu) => cpu.render_delivery_into_planes(frame, pose, dims, color, planes)?,
+        Executor::Custom(custom) => {
+            custom.render_delivery_into(frame, pose, dims, color, DeliveryTarget::Host(planes))?
+        }
+        #[cfg(feature = "gpu")]
+        Executor::Gpu(_) => unreachable!("routed from non-GPU arm"),
+    }
+    Ok(t0.elapsed())
+}
 
 impl Session {
     /// Submit a CPU-resident frame set, run scheduled detection and pose resolution,
@@ -190,64 +230,106 @@ impl Session {
                 exp.1
             )));
         }
-        let pixel_format = if delivery_format == crate::sink::DeliveryFormat::Nv12
-            && !self.sinks.is_empty()
-            && self
-                .sinks
-                .iter()
-                .all(super::sinks::SinkRunner::prefers_yuv420p)
-        {
-            crate::sink::PixelFormat::Yuv420p
-        } else {
-            delivery_format.pixel_format()
-        };
         let frame_len = delivery_format.frame_bytes(width, height).ok_or_else(|| {
             SessionError::Config(format!(
                 "output dimensions {width}x{height} are invalid for {delivery_format:?} delivery"
             ))
         })?;
-        let mut delivery_color = self.delivery_color;
-        delivery_color.samples = if pixel_format == crate::sink::PixelFormat::P010 {
-            crate::render::color::YuvSampleFormat::P010
+        let had_sinks = !self.sinks.is_empty();
+        let mut rendered_any = false;
+        let mut stitch = Duration::ZERO;
+        let mut sub = SubmitTiming::default();
+
+        #[cfg(target_os = "linux")]
+        self.deliver_dmabuf_sinks(
+            frame,
+            pose,
+            (width, height),
+            delivery_format,
+            pts_us,
+            &mut stitch,
+            &mut sub,
+            &mut rendered_any,
+        )?;
+
+        let cpu_indices: Vec<usize> = self
+            .sinks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (!s.is_dmabuf()).then_some(i))
+            .collect();
+        let pixel_format = if delivery_format == crate::sink::DeliveryFormat::Nv12
+            && !cpu_indices.is_empty()
+            && cpu_indices
+                .iter()
+                .all(|&idx| self.sinks[idx].prefers_yuv420p())
+        {
+            PixelFormat::Yuv420p
         } else {
-            crate::render::color::YuvSampleFormat::Unorm8
+            delivery_format.pixel_format()
         };
-        let mut out = self.delivery_pool.checkout(frame_len);
-        let stitch_t0 = Instant::now();
-        match &mut self.executor {
-            Executor::Cpu(cpu) => cpu.render_delivery_into(
+        let delivery_color = delivery_color_for_format(self.delivery_color, pixel_format);
+
+        let cpu_handled = if cpu_indices.len() == 1 && self.sinks[cpu_indices[0]].has_buffer_pool()
+        {
+            self.try_deliver_direct_host_sink(
+                cpu_indices[0],
                 frame,
                 pose,
                 (width, height),
                 delivery_color,
                 pixel_format,
-                &mut out,
-            )?,
-            Executor::Custom(custom) => custom.render_delivery_into(
-                frame,
-                pose,
-                (width, height),
-                delivery_color,
-                pixel_format,
-                &mut out,
-            )?,
-            #[cfg(feature = "gpu")]
-            Executor::Gpu(_) => unreachable!("routed from non-GPU arm"),
-        }
-        let stitch = stitch_t0.elapsed();
-        let sub = if self.sinks.is_empty() {
-            self.delivery_pool.recycle(out);
-            super::sinks::SubmitTiming::default()
-        } else {
-            let owned = super::sinks::OwnedOutputFrame {
-                data: self.delivery_pool.share(out),
-                width,
-                height,
-                format: pixel_format,
                 pts_us,
-            };
-            super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
+                &mut stitch,
+                &mut sub,
+                &mut rendered_any,
+            )?
+        } else {
+            false
         };
+
+        if !cpu_handled && (!cpu_indices.is_empty() || !had_sinks) {
+            let mut out = self.delivery_pool.checkout(frame_len);
+            let planes = HostOutputPlanesMut::from_packed(pixel_format, (width, height), &mut out)
+                .map_err(SessionError::Config)?;
+            match render_host_planes(
+                &mut self.executor,
+                frame,
+                pose,
+                (width, height),
+                delivery_color,
+                planes,
+            ) {
+                Ok(dur) => {
+                    stitch += dur;
+                    rendered_any = true;
+                }
+                Err(err) => {
+                    self.delivery_pool.recycle(out);
+                    return Err(err);
+                }
+            }
+            if cpu_indices.is_empty() {
+                self.delivery_pool.recycle(out);
+            } else {
+                let owned = super::sinks::OwnedOutputFrame {
+                    data: self.delivery_pool.share(out),
+                    width,
+                    height,
+                    format: pixel_format,
+                    pts_us,
+                };
+                add_submit_timing(
+                    &mut sub,
+                    super::sinks::deliver_owned_frame(
+                        &mut self.sinks,
+                        &mut self.retired_sinks,
+                        &owned,
+                    )?,
+                );
+            }
+        }
+
         let replay = if frame.is_host() {
             self.record_host_stacked_replay(frame)
         } else {
@@ -261,9 +343,238 @@ impl Session {
             submit: sub.work,
             sink_wait: sub.wait,
             pacing_wait: sub.pacing_wait,
-            output_delivered: true,
+            output_delivered: rendered_any,
+            skipped_render: !rendered_any,
             ..Default::default()
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_dmabuf_sinks(
+        &mut self,
+        frame: &FrameSet,
+        pose: RenderPose,
+        dims: (u32, u32),
+        delivery_format: crate::sink::DeliveryFormat,
+        pts_us: Option<i64>,
+        stitch: &mut Duration,
+        sub: &mut SubmitTiming,
+        rendered_any: &mut bool,
+    ) -> Result<(), SessionError> {
+        let format = delivery_format.pixel_format();
+        let color = delivery_color_for_format(self.delivery_color, format);
+        let mut i = 0;
+        while i < self.sinks.len() {
+            if !self.sinks[i].is_dmabuf() {
+                i += 1;
+                continue;
+            }
+            let acquired = match self.sinks[i].acquire_buffer(dims.0, dims.1, format) {
+                Ok((Some(buf), t)) => {
+                    add_submit_timing(sub, t);
+                    Ok(buf)
+                }
+                Ok((None, t)) => {
+                    add_submit_timing(sub, t);
+                    Err(self.sinks[i]
+                        .record_invalid_buffer("DMA-BUF sink returned no output buffer".into()))
+                }
+                Err(err) => Err(err),
+            };
+            let mut acquired = match acquired {
+                Ok(buf) => buf,
+                Err(err) => {
+                    super::sinks::handle_sink_error(
+                        &mut self.sinks,
+                        &mut self.retired_sinks,
+                        i,
+                        err,
+                    )?;
+                    continue;
+                }
+            };
+            let validated_info = match &acquired.buffer {
+                SinkBuffer::DmaBuf(d) => {
+                    let info = d.info();
+                    crate::sink::validate_dmabuf_output(&info, dims, format).map(|()| info)
+                }
+                SinkBuffer::Host(_) => {
+                    Err("DMA-BUF sink returned a host buffer instead of a DMA-BUF surface".into())
+                }
+            };
+            let info = match validated_info {
+                Ok(info) => info,
+                Err(reason) => {
+                    drop(acquired);
+                    let err = self.sinks[i].record_invalid_buffer(reason);
+                    super::sinks::handle_sink_error(
+                        &mut self.sinks,
+                        &mut self.retired_sinks,
+                        i,
+                        err,
+                    )?;
+                    continue;
+                }
+            };
+            let t0 = Instant::now();
+            let render_res = match (&mut self.executor, &mut acquired.buffer) {
+                (Executor::Custom(custom), SinkBuffer::DmaBuf(d)) => custom.render_delivery_into(
+                    frame,
+                    pose,
+                    dims,
+                    color,
+                    crate::sink::DeliveryTarget::DmaBuf {
+                        info,
+                        buffer: d.as_mut(),
+                    },
+                ),
+                (Executor::Cpu(_), _) => unreachable!("DMA-BUF sink requires CustomExecutor"),
+                #[cfg(feature = "gpu")]
+                (Executor::Gpu(_), _) => unreachable!("routed from non-GPU arm"),
+                (_, SinkBuffer::Host(_)) => unreachable!("validated as SinkBuffer::DmaBuf above"),
+            };
+            if let Err(err) = render_res {
+                drop(acquired);
+                return Err(err.into());
+            }
+            *stitch += t0.elapsed();
+            *rendered_any = true;
+            let out_frame = OutputBufferFrame {
+                buffer: acquired.buffer,
+                width: dims.0,
+                height: dims.1,
+                format,
+                pts_us,
+            };
+            match self.sinks[i].deliver_buffer(out_frame, acquired.lease) {
+                Ok(t) => {
+                    add_submit_timing(sub, t);
+                    i += 1;
+                }
+                Err(err) => super::sinks::handle_sink_error(
+                    &mut self.sinks,
+                    &mut self.retired_sinks,
+                    i,
+                    err,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_deliver_direct_host_sink(
+        &mut self,
+        idx: usize,
+        frame: &FrameSet,
+        pose: RenderPose,
+        dims: (u32, u32),
+        color: crate::render::color::YuvColor,
+        format: PixelFormat,
+        pts_us: Option<i64>,
+        stitch: &mut Duration,
+        sub: &mut SubmitTiming,
+        rendered_any: &mut bool,
+    ) -> Result<bool, SessionError> {
+        enum RenderOutcome {
+            Ok(Duration),
+            Invalid(String),
+            ExecErr(SessionError),
+        }
+
+        let mut acquired = match self.sinks[idx].acquire_buffer(dims.0, dims.1, format) {
+            Ok((Some(buf), t)) => {
+                add_submit_timing(sub, t);
+                buf
+            }
+            Ok((None, t)) => {
+                add_submit_timing(sub, t);
+                return Ok(false);
+            }
+            Err(err) => {
+                super::sinks::handle_sink_error(
+                    &mut self.sinks,
+                    &mut self.retired_sinks,
+                    idx,
+                    err,
+                )?;
+                return Ok(true);
+            }
+        };
+        let outcome = match &mut acquired.buffer {
+            SinkBuffer::Host(host) if host.dims() != dims => RenderOutcome::Invalid(format!(
+                "sink buffer dims {:?} do not match requested {}x{}",
+                host.dims(),
+                dims.0,
+                dims.1
+            )),
+            SinkBuffer::Host(host) if host.format() != format => RenderOutcome::Invalid(format!(
+                "sink buffer format {:?} does not match requested {format:?}",
+                host.format()
+            )),
+            SinkBuffer::Host(host) => {
+                let planes = host.planes_mut();
+                match planes.validate(dims, format) {
+                    Ok(()) => {
+                        match render_host_planes(
+                            &mut self.executor,
+                            frame,
+                            pose,
+                            dims,
+                            color,
+                            planes,
+                        ) {
+                            Ok(dur) => RenderOutcome::Ok(dur),
+                            Err(err) => RenderOutcome::ExecErr(err),
+                        }
+                    }
+                    Err(reason) => RenderOutcome::Invalid(reason),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            SinkBuffer::DmaBuf(_) => RenderOutcome::Invalid(
+                "CpuBytes sink returned a DMA-BUF surface instead of a host buffer".into(),
+            ),
+        };
+        match outcome {
+            RenderOutcome::Ok(dur) => {
+                *stitch += dur;
+                *rendered_any = true;
+                let out_frame = OutputBufferFrame {
+                    buffer: acquired.buffer,
+                    width: dims.0,
+                    height: dims.1,
+                    format,
+                    pts_us,
+                };
+                match self.sinks[idx].deliver_buffer(out_frame, acquired.lease) {
+                    Ok(t) => add_submit_timing(sub, t),
+                    Err(err) => super::sinks::handle_sink_error(
+                        &mut self.sinks,
+                        &mut self.retired_sinks,
+                        idx,
+                        err,
+                    )?,
+                }
+                Ok(true)
+            }
+            RenderOutcome::ExecErr(err) => {
+                drop(acquired);
+                Err(err)
+            }
+            RenderOutcome::Invalid(reason) => {
+                drop(acquired);
+                let err = self.sinks[idx].record_invalid_buffer(reason);
+                super::sinks::handle_sink_error(
+                    &mut self.sinks,
+                    &mut self.retired_sinks,
+                    idx,
+                    err,
+                )?;
+                Ok(true)
+            }
+        }
     }
 
     /// Render camera-ordered imported Y/UV texture views and deliver packed output to sinks.

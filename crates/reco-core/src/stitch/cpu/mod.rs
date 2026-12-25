@@ -25,11 +25,11 @@ use crate::render::color_match::{
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 use crate::render::viewport::ViewportSize;
 use crate::render::{displayed_stream_size, validate_camera_rotations};
-use crate::sink::PixelFormat;
+use crate::sink::{HostOutputPlanesMut, PixelFormat};
 use crate::source::{FrameSet, StreamLayout};
 
 use self::fast_color::{ColorMatchRgb, PreparedOutputColor};
-use self::fast_render::{FastOutputLayout, FastSourcePlanes, render_frame_delivery};
+use self::fast_render::{FastSourcePlanes, render_frame_delivery};
 use self::pool::CpuWorkerPool;
 use self::tile_plan::{CachedFramePlan, FastRig, FrameGeometry, GeometryKey, TILE_SIZE};
 use super::StitchError;
@@ -569,11 +569,8 @@ impl CpuExecutor {
                 && matches!(self.calib.projection, Projection::CameraRig(_)))
     }
 
-    /// Fast dynamic-viewport CPU render directly into a pre-sized `NV12` or planar `YUV420P` buffer.
-    ///
-    /// Preserves the exact `viewport_size` projection and crops trailing columns/rows to
-    /// `delivery_dims`, matching the `stitch_rgba` + `rgba_to_nv12` contract without allocating
-    /// a full-frame RGBA intermediate.
+    /// Fast dynamic-viewport CPU render directly into a pre-sized packed `NV12` or planar `YUV420P` slice.
+    #[cfg(test)]
     pub(crate) fn render_delivery_into(
         &mut self,
         frames: &FrameSet,
@@ -583,15 +580,11 @@ impl CpuExecutor {
         format: PixelFormat,
         out: &mut [u8],
     ) -> Result<(), StitchError> {
-        let layout = match format {
-            PixelFormat::Nv12 => FastOutputLayout::Nv12,
-            PixelFormat::Yuv420p => FastOutputLayout::Yuv420p,
-            other => {
-                return Err(StitchError::InvalidConfig(format!(
-                    "CPU fast delivery only supports Nv12 or Yuv420p, got {other:?}"
-                )));
-            }
-        };
+        if !matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p) {
+            return Err(StitchError::InvalidConfig(format!(
+                "CPU fast delivery only supports Nv12 or Yuv420p, got {format:?}"
+            )));
+        }
         let (dw, dh) = delivery_dims;
         if dw == 0
             || dh == 0
@@ -615,6 +608,45 @@ impl CpuExecutor {
                 actual: out.len(),
             });
         }
+        let planes = HostOutputPlanesMut::from_packed(format, delivery_dims, out)
+            .map_err(StitchError::InvalidConfig)?;
+        self.render_delivery_into_planes(frames, pose, delivery_dims, delivery_color, planes)
+    }
+
+    /// Fast dynamic-viewport CPU render directly into strided `NV12` or planar `YUV420P` output planes.
+    ///
+    /// Preserves the exact `viewport_size` projection and crops trailing columns/rows to
+    /// `delivery_dims`, matching the `stitch_rgba` + `rgba_to_nv12` contract without allocating
+    /// a full-frame RGBA intermediate.
+    pub(crate) fn render_delivery_into_planes(
+        &mut self,
+        frames: &FrameSet,
+        pose: RenderPose,
+        delivery_dims: (u32, u32),
+        delivery_color: YuvColor,
+        out: HostOutputPlanesMut<'_>,
+    ) -> Result<(), StitchError> {
+        let format = out.pixel_format();
+        if !matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p) {
+            return Err(StitchError::InvalidConfig(format!(
+                "CPU fast delivery only supports Nv12 or Yuv420p, got {format:?}"
+            )));
+        }
+        let (dw, dh) = delivery_dims;
+        if dw == 0
+            || dh == 0
+            || !dw.is_multiple_of(2)
+            || !dh.is_multiple_of(2)
+            || dw > self.viewport_size.width
+            || dh > self.viewport_size.height
+        {
+            return Err(StitchError::InvalidConfig(format!(
+                "invalid CPU delivery dimensions {dw}x{dh} for viewport {}x{}",
+                self.viewport_size.width, self.viewport_size.height
+            )));
+        }
+        out.validate(delivery_dims, format)
+            .map_err(StitchError::InvalidConfig)?;
 
         let chart = self
             .output_chart_override
@@ -660,7 +692,6 @@ impl CpuExecutor {
                     chart,
                     delivery_dims,
                     delivery_color,
-                    layout,
                     active_grade,
                     color_matches.as_deref(),
                     out,
@@ -709,7 +740,6 @@ impl CpuExecutor {
                     chart,
                     delivery_dims,
                     delivery_color,
-                    layout,
                     active_grade,
                     color_matches.as_deref(),
                     out,
@@ -756,7 +786,6 @@ impl CpuExecutor {
                     chart,
                     delivery_dims,
                     delivery_color,
-                    layout,
                     active_grade,
                     color_matches.as_deref(),
                     out,
@@ -844,10 +873,9 @@ impl CpuExecutor {
         chart: SphericalMap,
         delivery_dims: (u32, u32),
         delivery_color: YuvColor,
-        layout: FastOutputLayout,
         active_grade: ColorGrade,
         color_matches: Option<&[ColorMatchRgb]>,
-        out: &mut [u8],
+        out: HostOutputPlanesMut<'_>,
     ) {
         let source_color = YuvColor {
             samples: sources.sample_format(),
@@ -884,10 +912,41 @@ impl CpuExecutor {
             &self.orientations,
             fast_realtime,
         ) else {
-            let y_len = (delivery_dims.0 as usize) * (delivery_dims.1 as usize);
+            let (w, h) = (delivery_dims.0 as usize, delivery_dims.1 as usize);
             let black_y = if delivery_color.full_range { 0 } else { 16 };
-            out[..y_len].fill(black_y);
-            out[y_len..].fill(128);
+            match out {
+                HostOutputPlanesMut::Nv12 {
+                    y,
+                    y_stride,
+                    uv,
+                    uv_stride,
+                } => {
+                    for r in 0..h {
+                        y[r * y_stride..r * y_stride + w].fill(black_y);
+                    }
+                    for r in 0..(h / 2) {
+                        uv[r * uv_stride..r * uv_stride + w].fill(128);
+                    }
+                }
+                HostOutputPlanesMut::Yuv420p {
+                    y,
+                    y_stride,
+                    u,
+                    u_stride,
+                    v,
+                    v_stride,
+                } => {
+                    for r in 0..h {
+                        y[r * y_stride..r * y_stride + w].fill(black_y);
+                    }
+                    let cw = w / 2;
+                    for r in 0..(h / 2) {
+                        u[r * u_stride..r * u_stride + cw].fill(128);
+                        v[r * v_stride..r * v_stride + cw].fill(128);
+                    }
+                }
+                _ => unreachable!("CPU delivery validated as Nv12 or Yuv420p"),
+            }
             return;
         };
 
@@ -956,7 +1015,6 @@ impl CpuExecutor {
             delivery_color,
             output_color,
             color_matches,
-            layout,
             self.render_quality,
             cached_stripes,
             pool,
@@ -5450,6 +5508,144 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_strided_output_planes_match_packed_across_formats_modes_and_unpadded_last_row() {
+        use std::sync::Arc;
+
+        use crate::source::Nv12Data;
+        use crate::stitch::test_support::{calib, rp};
+
+        let (cw, ch, ow, oh) = (96u32, 64u32, 64u32, 42u32);
+        let (w, h) = (ow as usize, oh as usize);
+        let cal = calib(cw, ch);
+        let cams: Vec<Arc<Nv12Data>> = (0..2)
+            .map(|cam| {
+                let y = (0..(cw * ch) as usize)
+                    .map(|i| {
+                        (16 + ((i % cw as usize) * 3 + (i / cw as usize) * 5 + cam * 41) % 210)
+                            as u8
+                    })
+                    .collect();
+                let uv = (0..(cw * ch / 2) as usize)
+                    .map(|i| (96 + ((i + cam * 17) % 64)) as u8)
+                    .collect();
+                Arc::new(Nv12Data::new((cw, ch), y, uv).unwrap())
+            })
+            .collect();
+        let frames = FrameSet::Nv12(cams);
+        let color = YuvColor::default();
+        let delivery_bytes = crate::sink::DeliveryFormat::Nv12
+            .frame_bytes(ow, oh)
+            .unwrap();
+        let pose = rp(0.08, -0.04, 72.0);
+        let check_plane =
+            |buf: &[u8], expected: &[u8], row_w: usize, rows: usize, stride: usize, pad: u8| {
+                for r in 0..rows {
+                    assert_eq!(
+                        &buf[r * stride..r * stride + row_w],
+                        &expected[r * row_w..(r + 1) * row_w]
+                    );
+                    if r + 1 < rows {
+                        assert!(
+                            buf[r * stride + row_w..(r + 1) * stride]
+                                .iter()
+                                .all(|&b| b == pad)
+                        );
+                    }
+                }
+            };
+
+        for graded in [false, true] {
+            let mut exec = CpuExecutor::new(
+                cal.clone(),
+                ViewportSize {
+                    width: ow,
+                    height: oh,
+                },
+                vec![(cw, ch); 2],
+                false,
+            )
+            .unwrap();
+            if graded {
+                exec.set_color_grade(ColorGrade {
+                    exposure_ev: 0.25,
+                    contrast: 0.15,
+                    ..ColorGrade::IDENTITY
+                })
+                .unwrap();
+            }
+            for quality in [CpuRenderQuality::Reference, CpuRenderQuality::FastRealtime] {
+                exec.set_render_quality(quality);
+                let (mut packed, y_stride, uv_stride) = (vec![0u8; delivery_bytes], w + 19, w + 11);
+
+                // NV12 strided with unpadded final row.
+                exec.render_delivery_into(
+                    &frames,
+                    pose,
+                    (ow, oh),
+                    color,
+                    PixelFormat::Nv12,
+                    &mut packed,
+                )
+                .unwrap();
+                let (mut y, mut uv) = (
+                    vec![0xA5; (h - 1) * y_stride + w],
+                    vec![0x5A; (h / 2 - 1) * uv_stride + w],
+                );
+                exec.render_delivery_into_planes(
+                    &frames,
+                    pose,
+                    (ow, oh),
+                    color,
+                    HostOutputPlanesMut::Nv12 {
+                        y: &mut y,
+                        y_stride,
+                        uv: &mut uv,
+                        uv_stride,
+                    },
+                )
+                .unwrap();
+                check_plane(&y, &packed[..w * h], w, h, y_stride, 0xA5);
+                check_plane(&uv, &packed[w * h..], w, h / 2, uv_stride, 0x5A);
+
+                // Planar YUV420P strided with asymmetric U/V strides and unpadded final row.
+                exec.render_delivery_into(
+                    &frames,
+                    pose,
+                    (ow, oh),
+                    color,
+                    PixelFormat::Yuv420p,
+                    &mut packed,
+                )
+                .unwrap();
+                let (u_stride, v_stride) = (w / 2 + 7, w / 2 + 13);
+                let mut y2 = vec![0xB4; (h - 1) * y_stride + w];
+                let mut u2 = vec![0xC3; (h / 2 - 1) * u_stride + w / 2];
+                let mut v2 = vec![0xD2; (h / 2 - 1) * v_stride + w / 2];
+                exec.render_delivery_into_planes(
+                    &frames,
+                    pose,
+                    (ow, oh),
+                    color,
+                    HostOutputPlanesMut::Yuv420p {
+                        y: &mut y2,
+                        y_stride,
+                        u: &mut u2,
+                        u_stride,
+                        v: &mut v2,
+                        v_stride,
+                    },
+                )
+                .unwrap();
+                let u_off = w * h;
+                let v_off = u_off + (w / 2) * (h / 2);
+                check_plane(&y2, &packed[..u_off], w, h, y_stride, 0xB4);
+                check_plane(&u2, &packed[u_off..v_off], w / 2, h / 2, u_stride, 0xC3);
+                check_plane(&v2, &packed[v_off..], w / 2, h / 2, v_stride, 0xD2);
             }
         }
     }

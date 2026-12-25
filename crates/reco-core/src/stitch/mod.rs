@@ -20,7 +20,7 @@ use crate::render::PipelineError;
 use crate::render::color::{ColorGrade, ColorGradeMode, ColorMatchMode, OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
-use crate::sink::{DeliveryFormat, PixelFormat};
+use crate::sink::{DeliveryFormat, DeliveryTarget};
 use crate::source::{FrameSet, StreamLayout};
 
 /// Errors a stitch backend can return.
@@ -82,15 +82,20 @@ pub trait CustomExecutor: Any + Send {
     /// Apply a validated live calibration update.
     fn apply_calibration(&mut self, calibration: Calibration);
 
-    /// Render one frame set at `pose` directly into a pre-sized delivery buffer `out`.
+    /// Render one frame set at `pose` directly into a validated [`DeliveryTarget`].
+    ///
+    /// Host targets may carry row-strided planes (`HostOutputPlanesMut`); Linux DMA-BUF
+    /// targets (`DeliveryTarget::DmaBuf`) are supplied only when
+    /// `Self::accepts_dmabuf_output` returns `true`. When a session mixes DMA-BUF sinks
+    /// with host sinks (or attaches multiple DMA-BUF sinks), the session invokes this method
+    /// once per DMA-BUF sink plus once for shared host delivery on the same `(frames, pose)`.
     fn render_delivery_into(
         &mut self,
         frames: &FrameSet,
         pose: RenderPose,
         dims: (u32, u32),
         color: YuvColor,
-        format: PixelFormat,
-        out: &mut [u8],
+        target: DeliveryTarget<'_>,
     ) -> Result<(), StitchError>;
 
     /// Output dimensions `(width, height)` in pixels.
@@ -132,6 +137,13 @@ pub trait CustomExecutor: Any + Send {
     /// Whether this backend accepts native resident frames (`FrameSet::Native` and
     /// `FrameSource::is_gpu_resident()`) directly in [`Self::render_delivery_into`].
     fn accepts_native_frames(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend can render directly into sink-owned Linux DMA-BUF
+    /// output surfaces ([`DeliveryTarget::DmaBuf`]).
+    #[cfg(target_os = "linux")]
+    fn accepts_dmabuf_output(&self) -> bool {
         false
     }
 
@@ -373,6 +385,22 @@ impl Executor {
             #[cfg(feature = "gpu")]
             Self::Gpu(_) => true,
             Self::Custom(c) => c.accepts_native_frames(),
+        }
+    }
+
+    pub(crate) fn accepts_dmabuf_output(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match self {
+                Self::Custom(c) => c.accepts_dmabuf_output(),
+                Self::Cpu(_) => false,
+                #[cfg(feature = "gpu")]
+                Self::Gpu(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
