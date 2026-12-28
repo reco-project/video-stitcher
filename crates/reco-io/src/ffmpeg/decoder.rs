@@ -37,12 +37,13 @@ use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwa
 
 #[cfg(any(feature = "gpu", test))]
 pub(crate) use probe::probe_first_packet_is_irap;
+pub(in crate::ffmpeg) use probe::{
+    ExactIndexCheck, check_indexed_cfr, context_first_packet_is_irap, packet_nal_format,
+    packet_starts_with_irap, stream_rotation,
+};
 pub(crate) use probe::{
     RecordingMetadata, compare_rates, exact_frame_count, indexed_visible_frame_count,
     probe_recording, rates_within_1ppm, stream_frame_rate,
-};
-pub(in crate::ffmpeg) use probe::{
-    context_first_packet_is_irap, packet_nal_format, packet_starts_with_irap, stream_rotation,
 };
 use probe::{
     is_plausible_rate, probe_hdr_frame_side_data, recording_metadata_from_context, stream_color,

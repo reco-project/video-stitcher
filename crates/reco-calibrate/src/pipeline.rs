@@ -26,18 +26,6 @@ const MAX_IMU_ROLL_DEG: f64 = 60.0;
 /// Diagnostic threshold for logging IMU vs. field-corner framing disagreement.
 #[cfg(any(feature = "io", test))]
 const MAX_IMU_FIELD_DISAGREEMENT_DEG: f64 = 10.0;
-/// Exact rational check that two positive frame rates differ by at most 1 ppm
-/// (`|a - b| / max(a, b) <= 1 / 1_000_000`), matching `reco_io::ffmpeg::calibration_io`.
-fn rates_within_1ppm(a: (u32, u32), b: (u32, u32)) -> bool {
-    if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
-        return false;
-    }
-    let lhs = u128::from(a.0) * u128::from(b.1);
-    let rhs = u128::from(b.0) * u128::from(a.1);
-    let (lo, hi) = if lhs <= rhs { (lhs, rhs) } else { (rhs, lhs) };
-    (hi - lo) * 1_000_000 <= hi
-}
-
 /// Shortest angular difference in degrees between two angles in radians.
 #[cfg(any(feature = "io", test))]
 fn angle_diff_deg(a: f64, b: f64) -> f64 {
@@ -297,10 +285,13 @@ impl CalibrationPipeline {
             || left_fps <= 0.0
             || !right_fps.is_finite()
             || right_fps <= 0.0
-            || !rates_within_1ppm(left_info.fps_rational, right_info.fps_rational)
+            || left_info.fps_rational.0 == 0
+            || left_info.fps_rational.1 == 0
+            || right_info.fps_rational.0 == 0
+            || right_info.fps_rational.1 == 0
         {
             return Err(CalibrateError::InvalidConfig(
-                "frame-index synchronization requires matching frame rates".into(),
+                "calibration requires positive finite frame rates".into(),
             ));
         }
         Ok(Self {
@@ -385,10 +376,10 @@ impl CalibrationPipeline {
         )
     }
 
-    /// Video frame rate in FPS.
+    /// Output pairing cadence in FPS (`min(left_fps, right_fps)`).
     #[cfg(feature = "io")]
-    pub(crate) fn fps(&self) -> f64 {
-        self.left_info.fps
+    pub(crate) fn output_fps(&self) -> f64 {
+        self.left_info.fps.min(self.right_info.fps)
     }
 
     /// Extract per-camera IMU gravity vectors and optional native-gyro sync fallback.
@@ -669,9 +660,9 @@ impl CalibrationPipeline {
         );
         if drift_ppm.abs() > 50.0 {
             log::info!(
-                "audio sync measured significant clock drift ({:+.1} ppm, ~{:.1} frames/hour); saved to calibration for drift-compensated stitching",
+                "audio sync measured significant clock drift ({:+.1} ppm, ~{:.1} right frames/hour); saved to calibration for drift-compensated stitching",
                 drift_ppm,
-                drift_ppm.abs() * 1e-6 * 3600.0 * self.left_info.fps
+                drift_ppm.abs() * 1e-6 * 3600.0 * self.right_info.fps
             );
         }
         self.sync_offset_us = Some(offset_us);
@@ -1106,48 +1097,102 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_fps_tolerance_accepts_container_quantized_equivalents_and_rejects_drift() {
-        let info = |fps: f64, fps_rational: (u32, u32)| VideoInfo {
+    fn pipeline_accepts_mixed_fps_and_rejects_invalid_rates() {
+        let info = |fps: f64, fps_rational: (u32, u32), total_frames: u64| VideoInfo {
             #[cfg(feature = "io")]
             segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
                 path: "unused.mp4".into(),
                 start_frame: 0,
-                frames: 120,
+                frames: total_frames,
                 start_secs: 0.0,
-                duration_secs: 120.0 / fps,
+                duration_secs: total_frames as f64 / fps,
             }],
             fps,
             fps_rational,
-            total_frames: 120,
+            total_frames,
         };
-        let from_rat = |r: (u32, u32)| info(f64::from(r.0) / f64::from(r.1), r);
+        let from_rat =
+            |r: (u32, u32), frames: u64| info(f64::from(r.0) / f64::from(r.1), r, frames);
 
-        // Equivalent 60000/1001 MP4 vs 19001/317 MKV (~0.05 ppm) and exact 1.0 ppm
-        // 30000/1001 vs 2997/100 succeed in both orders.
+        // Matching, equivalent NTSC/container, and arbitrary mixed-FPS pairs succeed in both orders.
         for (a, b) in [
             ((60_000, 1001), (19_001, 317)),
             ((30_000, 1001), (2997, 100)),
+            ((30, 1), (60, 1)),
+            ((24, 1), (60, 1)),
+            ((30_000, 1001), (60_000, 1001)),
+            ((30_000, 1001), (30, 1)),
         ] {
             assert!(
-                CalibrationPipeline::new(from_rat(a), from_rat(b), CalibrationConfig::default())
-                    .is_ok()
+                CalibrationPipeline::new(
+                    from_rat(a, 120),
+                    from_rat(b, 240),
+                    CalibrationConfig::default()
+                )
+                .is_ok()
             );
             assert!(
-                CalibrationPipeline::new(from_rat(b), from_rat(a), CalibrationConfig::default())
-                    .is_ok()
+                CalibrationPipeline::new(
+                    from_rat(b, 240),
+                    from_rat(a, 120),
+                    CalibrationConfig::default()
+                )
+                .is_ok()
             );
         }
 
-        // Drifting, mismatched, or non-positive/non-finite frame rates are rejected.
+        // Mixed-FPS frame_indices() matches PairingSchedule in both camera orders with offset + drift.
+        for (l_rat, r_rat, l_tot, r_tot, offset_us, drift_ppm) in [
+            ((30, 1), (60, 1), 300_u64, 600_u64, 250_000_i64, 500.0_f64),
+            ((60, 1), (30, 1), 600_u64, 300_u64, -250_000_i64, -500.0_f64),
+            ((24, 1), (60, 1), 240_u64, 600_u64, 12_500_i64, 0.0_f64),
+        ] {
+            let mut pipe = CalibrationPipeline::new(
+                from_rat(l_rat, l_tot),
+                from_rat(r_rat, r_tot),
+                CalibrationConfig {
+                    num_frames: 6,
+                    skip_start_secs: 1.0,
+                    skip_end_secs: 1.0,
+                },
+            )
+            .unwrap();
+            pipe.apply_audio_sync(ClockSyncEstimate {
+                offset_0_secs: if offset_us < 0 {
+                    (offset_us as f64 / 1e6) * (1.0 + drift_ppm * 1e-6)
+                } else {
+                    offset_us as f64 / 1e6
+                },
+                drift_ppm,
+                confidence: 20.0,
+            });
+            let (l_idx, r_idx) = pipe.frame_indices();
+            assert_eq!(l_idx.len(), 6);
+            assert_eq!(r_idx.len(), 6);
+            let sync = reco_core::calibration::FrameSync::new(
+                pipe.sync_offset_us.unwrap(),
+                pipe.sync_drift_ppm,
+            )
+            .unwrap();
+            let sched =
+                reco_core::calibration::PairingSchedule::new(&[l_rat, r_rat], sync).unwrap();
+            let out_fps = sched.output_fps().unwrap();
+            let total = sched.aligned_frame_count(&[l_tot, r_tot]);
+            let expected_base = sampling::select_frame_indices(total, out_fps, 6, 1.0, 1.0);
+            for (i, &n) in expected_base.iter().enumerate() {
+                assert_eq!(l_idx[i], sched.camera_frame(0, n).unwrap());
+                assert_eq!(r_idx[i], sched.camera_frame(1, n).unwrap());
+                assert!(l_idx[i] < l_tot && r_idx[i] < r_tot);
+            }
+        }
+
+        // Non-positive, zero-rational, or non-finite frame rates remain rejected.
         for (l, r) in [
-            (from_rat((30, 1)), from_rat((15_001, 500))),
-            (from_rat((15_001, 500)), from_rat((30, 1))),
-            (from_rat((30, 1)), from_rat((30_000, 1001))),
-            (from_rat((60, 1)), from_rat((30, 1))),
-            (info(0.0, (0, 1)), info(0.0, (0, 1))),
-            (info(-30.0, (30, 1)), info(-30.0, (30, 1))),
-            (info(f64::NAN, (30, 1)), from_rat((30, 1))),
-            (from_rat((30, 1)), info(f64::INFINITY, (30, 1))),
+            (info(0.0, (0, 1), 120), info(0.0, (0, 1), 120)),
+            (info(30.0, (30, 0), 120), from_rat((30, 1), 120)),
+            (info(-30.0, (30, 1), 120), info(-30.0, (30, 1), 120)),
+            (info(f64::NAN, (30, 1), 120), from_rat((30, 1), 120)),
+            (from_rat((30, 1), 120), info(f64::INFINITY, (30, 1), 120)),
         ] {
             let (lf, rf) = (l.fps, r.fps);
             assert!(

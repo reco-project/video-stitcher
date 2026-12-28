@@ -3178,3 +3178,83 @@ fn independent_live_mpegts_audio_rebases_nonzero_transport_origin() {
         );
     }
 }
+
+#[test]
+fn mixed_fps_stitch_job_preserves_min_cadence_and_audio_sync() {
+    reco_io::init();
+    let dir = tempfile::tempdir().unwrap();
+    let left_30 = dir.path().join("left_30.mp4");
+    let right_60 = dir.path().join("right_60.mp4");
+    let left_60 = dir.path().join("left_60.mp4");
+    let right_30 = dir.path().join("right_30.mp4");
+
+    // Left tone switches 440 Hz -> 880 Hz at t = 1.5s; right switches at t = 2.0s (+500 ms lag).
+    let left_expr = "'if(lt(t,1.5),0.5*sin(2*PI*440*t),0.5*sin(2*PI*880*t))'";
+    let right_expr = "'if(lt(t,2.0),0.5*sin(2*PI*440*t),0.5*sin(2*PI*880*t))'";
+    fixture_with_rate(&left_30, "64x64", "30", 4, left_expr);
+    fixture_with_rate(&right_60, "64x64", "60", 4, right_expr);
+    fixture_with_rate(&left_60, "64x64", "60", 4, left_expr);
+    fixture_with_rate(&right_30, "64x64", "30", 4, right_expr);
+
+    let cal = cal_with_offset(500_000);
+    // Trim [0.5s, 2.0s) on the aligned timeline -> 1.5s = 45 frames at 30 fps;
+    // the 440 -> 880 Hz transition must land at t = 1.0s in the output for both cameras.
+    for (tag, l, r, cam, policy) in [
+        (
+            "30_60_cam0_default",
+            &left_30,
+            &right_60,
+            0usize,
+            reco_core::session::LookaheadPolicy::TwoPass,
+        ),
+        (
+            "30_60_cam1_ring",
+            &left_30,
+            &right_60,
+            1usize,
+            reco_core::session::LookaheadPolicy::PacketRing,
+        ),
+        (
+            "60_30_cam0_ring",
+            &left_60,
+            &right_30,
+            0usize,
+            reco_core::session::LookaheadPolicy::PacketRing,
+        ),
+        (
+            "60_30_cam1_default",
+            &left_60,
+            &right_30,
+            1usize,
+            reco_core::session::LookaheadPolicy::TwoPass,
+        ),
+    ] {
+        let out = dir.path().join(format!("{tag}.mp4"));
+        let mut cfg = base_config(AudioMode::CopyFrom(cam));
+        cfg.window = ProcessingWindow::new(0.5, Some(2.0)).unwrap();
+        cfg.lookahead_secs = 0.5;
+        cfg.lookahead_policy = policy;
+        let res = run_stitch_job(
+            SourceSpec::stereo_files(l.clone(), r.clone()).into(),
+            cal.clone().into(),
+            &out,
+            cfg,
+            unconstrained_hooks(),
+            &Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            res.frames_processed, 45,
+            "{tag}: aligned frame count at 30 fps"
+        );
+        let dec = VideoDecoder::open_software(&out).unwrap();
+        assert_eq!(dec.frame_rate(), Some(ffmpeg_next::Rational(30, 1)));
+
+        let before = tone_hz_in(&out, "0.25", "0.40");
+        let after = tone_hz_in(&out, "1.15", "0.30");
+        assert!(
+            (before - 440.0).abs() < 30.0 && (after - 880.0).abs() < 30.0,
+            "{tag}: expected 440 -> 880 Hz transition at t=1.0s, got before={before:.1} Hz, after={after:.1} Hz"
+        );
+    }
+}

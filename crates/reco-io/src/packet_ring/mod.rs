@@ -425,7 +425,9 @@ impl CameraRing {
                 if !self.enforce_analysis_budget(analysis_budget, backend, interrupted)? {
                     return Ok(false);
                 }
-                if let Some(next_due) = next_due_raw {
+                if let Some(next_due) =
+                    next_due_raw.or_else(|| (self.analysis.next_raw < want_raw).then_some(want_raw))
+                {
                     match self.try_skip_analysis_frame(
                         next_due,
                         analysis_budget,
