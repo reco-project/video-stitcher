@@ -3,6 +3,7 @@
 use super::engine::BindingInfo;
 use super::*;
 use reco_core::detect::detector::YuvView;
+use reco_interop::cuda::{cuda_memcpy_htod_2d, cuda_synchronize};
 
 fn bindings() -> Vec<BindingInfo> {
     vec![
@@ -132,6 +133,7 @@ fn integer_letterbox_mapping_matches_written_roi() {
 }
 
 fn upload(bytes: &[u8]) -> CudaBuffer {
+    let _ctx = CudaContextGuard::push_primary().unwrap();
     let buffer = CudaBuffer::new(bytes.len()).unwrap();
     // SAFETY: `buffer` was just allocated with `bytes.len()` bytes.
     unsafe {
@@ -145,7 +147,7 @@ fn upload(bytes: &[u8]) -> CudaBuffer {
         )
         .unwrap();
     }
-    cuda::synchronize(std::ptr::null_mut()).unwrap();
+    cuda_synchronize().unwrap();
     buffer
 }
 

@@ -16,7 +16,7 @@ use reco_core::detect::detector::{
 };
 use reco_core::geometry::CameraIndex;
 use reco_interop::cuda::{
-    CUdeviceptr, CudaInteropError, cuda_ensure_context, cuda_mem_alloc, cuda_mem_free,
+    CUdeviceptr, CudaContextGuard, CudaInteropError, CudaStream, cuda_mem_alloc, cuda_mem_free,
 };
 
 use super::postprocess;
@@ -25,14 +25,48 @@ struct Allocation(CUdeviceptr);
 
 impl Allocation {
     fn new(bytes: usize) -> Result<Self, CudaInteropError> {
+        let _ctx = CudaContextGuard::push_primary()?;
         cuda_mem_alloc(bytes).map(Self)
     }
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        if let Err(error) = cuda_ensure_context().and_then(|()| cuda_mem_free(self.0)) {
+        if let Err(error) = CudaContextGuard::push_primary().and_then(|_ctx| cuda_mem_free(self.0))
+        {
             log::warn!("Failed to free detector CUDA allocation: {error}");
+        }
+    }
+}
+
+/// ORT `Session` wrapper that destroys the session while CUDA device 0's
+/// primary context is pushed so ORT's CUDA allocator cleanup (`cudaSetDevice`)
+/// cannot replace a caller's active foreign CUDA context.
+struct GuardedSession(Option<Session>);
+
+impl GuardedSession {
+    fn new(session: Session) -> Self {
+        Self(Some(session))
+    }
+
+    fn as_mut(&mut self) -> &mut Session {
+        self.0.as_mut().expect("ORT session alive until drop")
+    }
+}
+
+impl Drop for GuardedSession {
+    fn drop(&mut self) {
+        let Some(session) = self.0.take() else {
+            return;
+        };
+        match CudaContextGuard::push_primary() {
+            Ok(_ctx) => drop(session),
+            Err(error) => {
+                log::warn!("Failed to push CUDA primary context for ORT cleanup: {error}");
+                // Retain the session rather than dropping ORT's CUDA allocator
+                // unguarded on a foreign context.
+                std::mem::forget(session);
+            }
         }
     }
 }
@@ -50,12 +84,14 @@ struct InputLayout {
 ///
 /// Created via [`OrtGpuDetector::try_new`], which requires a registered CUDA-compatible inference provider.
 pub struct OrtGpuDetector {
-    session: Session,
+    session: GuardedSession,
     input_size: u32,
     confidence_threshold: f32,
     labels: Vec<String>,
     execution_provider: String,
     inputs: Vec<InputLayout>,
+    // Drain preprocessing work before freeing owned CUDA buffers.
+    stream: CudaStream,
     tensor_f32: Allocation,
     // One conversion allocation sized for the largest declared input. The offset locates UV.
     p010_scratch: Option<(Allocation, usize)>,
@@ -107,7 +143,7 @@ impl OrtGpuDetector {
             return Ok(None);
         }
 
-        cuda_ensure_context()?;
+        let _ctx = CudaContextGuard::push_primary()?;
 
         let crate::ort_session::CreatedOrtSession {
             session,
@@ -124,6 +160,8 @@ impl OrtGpuDetector {
                 Ok(InputLayout { size, letterbox })
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+        let stream = CudaStream::new_non_blocking()?;
 
         // Allocate GPU scratch buffers (checked arithmetic to prevent overflow).
         let tensor_size = (input_size as usize)
@@ -164,12 +202,13 @@ impl OrtGpuDetector {
         .map_err(|e| format!("CUDA MemoryInfo: {e}"))?;
 
         let mut detector = Self {
-            session,
+            session: GuardedSession::new(session),
             input_size,
             confidence_threshold,
             labels,
             execution_provider,
             inputs,
+            stream,
             tensor_f32,
             p010_scratch,
             cuda_memory_info,
@@ -182,7 +221,7 @@ impl OrtGpuDetector {
             let sz = input_size as usize;
             let warmup_data = vec![0.0f32; 3 * sz * sz];
             let tensor = ort::value::Tensor::from_array(([1, 3, sz, sz], warmup_data))?;
-            detector.session.run(ort::inputs![tensor])?;
+            detector.session.as_mut().run(ort::inputs![tensor])?;
             log::info!("OrtGpuDetector: warmup inference complete");
         }
 
@@ -238,49 +277,60 @@ impl OrtGpuDetector {
             ));
         }
 
-        // Ensure a CUDA context is current on this thread. The zero-copy
-        // frame loop may not have one after NVDEC decode pushes/pops its
-        // own context.
-        reco_interop::cuda::cuda_ensure_context()
-            .map_err(|e| DetectorError::InferenceFailed(format!("cuda_ensure_context: {e}")))?;
+        // Bind CUDA device 0's retained primary context for the duration of
+        // preprocessing and ORT execution so allocations, stream, kernels, and
+        // inference always share the same context without clobbering the
+        // caller's thread context.
+        let _ctx = CudaContextGuard::push_primary()
+            .map_err(|e| DetectorError::InferenceFailed(format!("CUDA primary context: {e}")))?;
 
-        // Step 0: Convert P010 (10-bit) to 8-bit NV12 if needed.
-        // The fused conversion reads 8-bit samples, so extract the high byte first.
-        let (nv12_y, nv12_y_pitch, nv12_uv, nv12_uv_pitch) = if is_10bit {
-            reco_core::profile_scope!("p010_to_nv12");
-            let (scratch, uv_offset) = self.p010_scratch.as_ref().ok_or_else(|| {
-                DetectorError::InferenceFailed(
-                    "P010 frame received but no conversion buffers allocated".into(),
+        // Enqueue P010 (if needed) and NV12 -> RGB CHW preprocessing onto our
+        // non-blocking stream, then unconditionally synchronize before either
+        // handing `tensor_f32` to ORT or returning an error (so no in-flight
+        // kernel keeps reading caller-borrowed frame memory after return).
+        let prep_result = (|| -> Result<(), DetectorError> {
+            let (nv12_y, nv12_y_pitch, nv12_uv, nv12_uv_pitch) = if is_10bit {
+                reco_core::profile_scope!("p010_to_nv12");
+                let (scratch, uv_offset) = self.p010_scratch.as_ref().ok_or_else(|| {
+                    DetectorError::InferenceFailed(
+                        "P010 frame received but no conversion buffers allocated".into(),
+                    )
+                })?;
+                let nv12_8bit_y = scratch.0;
+                let nv12_8bit_uv = scratch.0 + *uv_offset as u64;
+                // Convert Y plane: width * height samples.
+                crate::cuda_kernels::p010_plane_to_nv12(
+                    y_ptr,
+                    y_pitch,
+                    nv12_8bit_y,
+                    width,
+                    height,
+                    &self.stream,
                 )
-            })?;
-            let nv12_8bit_y = scratch.0;
-            let nv12_8bit_uv = scratch.0 + *uv_offset as u64;
-            // Convert Y plane: width * height samples.
-            crate::cuda_kernels::p010_plane_to_nv12(y_ptr, y_pitch, nv12_8bit_y, width, height)
                 .map_err(|e| {
                     DetectorError::InferenceFailed(format!("P010->NV12 Y conversion: {e}"))
                 })?;
-            // Convert UV plane: width * (height/2) samples.
-            // UV plane has width/2 pixel pairs, each 2 u16 values = width u16 samples per row.
-            crate::cuda_kernels::p010_plane_to_nv12(
-                uv_ptr,
-                uv_pitch,
-                nv12_8bit_uv,
-                width,
-                height / 2,
-            )
-            .map_err(|e| {
-                DetectorError::InferenceFailed(format!("P010->NV12 UV conversion: {e}"))
-            })?;
-            // The 8-bit buffers are tightly packed (no pitch padding).
-            (nv12_8bit_y, width as usize, nv12_8bit_uv, width as usize)
-        } else {
-            (y_ptr, y_pitch, uv_ptr, uv_pitch)
-        };
+                // Convert UV plane: width * (height/2) samples.
+                // UV plane has width/2 pixel pairs, each 2 u16 values = width u16 samples per row.
+                crate::cuda_kernels::p010_plane_to_nv12(
+                    uv_ptr,
+                    uv_pitch,
+                    nv12_8bit_uv,
+                    width,
+                    height / 2,
+                    &self.stream,
+                )
+                .map_err(|e| {
+                    DetectorError::InferenceFailed(format!("P010->NV12 UV conversion: {e}"))
+                })?;
+                // The 8-bit buffers are tightly packed (no pitch padding).
+                (nv12_8bit_y, width as usize, nv12_8bit_uv, width as usize)
+            } else {
+                (y_ptr, y_pitch, uv_ptr, uv_pitch)
+            };
 
-        // Combined NV12 -> float32 RGB CHW in one kernel pass.
-        // Expand limited-range input before the BT.709 conversion.
-        {
+            // Combined NV12 -> float32 RGB CHW in one kernel pass.
+            // Expand limited-range input before the BT.709 conversion.
             reco_core::profile_scope!("nv12_to_rgb_chw");
             crate::cuda_kernels::nv12_to_rgb_chw(
                 nv12_y,
@@ -297,9 +347,17 @@ impl OrtGpuDetector {
                 input.letterbox.scale,
                 rotation,
                 is_full_range,
+                &self.stream,
             )
-            .map_err(|e| DetectorError::InferenceFailed(format!("NV12->RGB CHW: {e}")))?;
-        }
+            .map_err(|e| DetectorError::InferenceFailed(format!("NV12->RGB CHW: {e}")))
+        })();
+
+        let sync_result = self
+            .stream
+            .synchronize()
+            .map_err(|e| DetectorError::InferenceFailed(format!("CUDA stream sync: {e}")));
+        prep_result?;
+        sync_result?;
 
         // Step 4: Wrap GPU buffer as ORT tensor and run inference.
         let outputs = {
@@ -316,6 +374,7 @@ impl OrtGpuDetector {
             .map_err(|e| DetectorError::InferenceFailed(format!("GPU tensor wrap: {e}")))?;
 
             self.session
+                .as_mut()
                 .run(ort::inputs![tensor])
                 .map_err(|e| DetectorError::InferenceFailed(format!("ort run: {e}")))?
         };

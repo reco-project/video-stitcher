@@ -3,7 +3,9 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 
-use super::{Result, cuda::CudaStream, sys};
+use reco_interop::cuda::{CudaContextGuard, CudaStream};
+
+use super::{Result, sys};
 
 pub(super) struct BindingInfo {
     pub name: String,
@@ -80,6 +82,7 @@ unsafe impl Send for TrtEngine {}
 impl TrtEngine {
     pub fn from_file(path: &Path) -> Result<Self> {
         let data = std::fs::read(path)?;
+        let _ctx = CudaContextGuard::push_primary()?;
         let runtime = unsafe { sys::trt_create_runtime() };
         if runtime.is_null() {
             return Err("failed to create TensorRT runtime".into());
@@ -136,6 +139,7 @@ impl TrtEngine {
     }
 
     pub fn into_context(self) -> Result<TrtContext> {
+        let _ctx = CudaContextGuard::push_primary()?;
         let ptr = unsafe { sys::trt_create_execution_context(self.engine) };
         if ptr.is_null() {
             return Err("failed to create TensorRT execution context".into());
@@ -146,7 +150,7 @@ impl TrtEngine {
 
 impl Drop for TrtEngine {
     fn drop(&mut self) {
-        if super::cuda::context_for_drop() {
+        if let Some(_ctx) = super::cuda::context_for_drop() {
             unsafe {
                 sys::trt_destroy_engine(self.engine);
                 sys::trt_destroy_runtime(self.runtime);
@@ -170,7 +174,8 @@ impl TrtContext {
         bindings: &mut [*mut c_void; 2],
         stream: &CudaStream,
     ) -> Result<()> {
-        if unsafe { sys::trt_enqueue_v2(self.ptr, bindings.as_mut_ptr(), stream.as_ptr()) } != 0 {
+        let _ctx = CudaContextGuard::push_primary()?;
+        if unsafe { sys::trt_enqueue_v2(self.ptr, bindings.as_mut_ptr(), stream.as_raw()) } != 0 {
             return Err("TensorRT enqueue failed".into());
         }
         Ok(())
@@ -179,7 +184,7 @@ impl TrtContext {
 
 impl Drop for TrtContext {
     fn drop(&mut self) {
-        if super::cuda::context_for_drop() {
+        if let Some(_ctx) = super::cuda::context_for_drop() {
             unsafe { sys::trt_destroy_context(self.ptr) };
         }
     }

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::letterbox::Letterbox;
-use reco_interop::cuda::cuda_memcpy_htod_2d;
+use reco_interop::cuda::{cuda_memcpy_htod_2d, cuda_synchronize};
 
 use crate::detectors::tensor_probe::MODEL;
 
@@ -39,11 +39,13 @@ fn invalid_source_dimensions_fail_before_model_or_cuda_initialization() {
 }
 
 fn upload(bytes: &[u8]) -> Allocation {
+    let _ctx = CudaContextGuard::push_primary().unwrap();
     let buffer = Allocation::new(bytes.len()).unwrap();
     // SAFETY: `buffer` was just allocated with `bytes.len()` bytes.
     unsafe {
         cuda_memcpy_htod_2d(buffer.0, bytes.len(), bytes, bytes.len(), bytes.len(), 1).unwrap();
     }
+    cuda_synchronize().unwrap();
     buffer
 }
 

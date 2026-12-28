@@ -51,6 +51,9 @@ const CUDA_SUCCESS: CUresult = 0;
 const CU_MEMORYTYPE_HOST: u32 = 1;
 const CU_MEMORYTYPE_DEVICE: u32 = 2;
 
+/// Stream creation flag for streams that do not synchronize with the legacy default stream.
+const CU_STREAM_NON_BLOCKING: u32 = 0x1;
+
 /// CUDA UUID (16 bytes, matching Vulkan's device UUID).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -141,7 +144,9 @@ struct CudaFunctions {
     cuda_get_device: unsafe extern "C" fn(*mut CUdevice) -> CUresult,
     cu_device_get_uuid: unsafe extern "C" fn(*mut CUuuid, CUdevice) -> CUresult,
     cu_ctx_synchronize: unsafe extern "C" fn() -> CUresult,
-    cu_stream_synchronize: unsafe extern "C" fn(*mut c_void) -> CUresult,
+    cu_stream_create: unsafe extern "C" fn(*mut CUstream, u32) -> CUresult,
+    cu_stream_destroy_v2: unsafe extern "C" fn(CUstream) -> CUresult,
+    cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
 
     // Context management
     cu_init: unsafe extern "C" fn(u32) -> CUresult,
@@ -154,6 +159,7 @@ struct CudaFunctions {
 
     // 2D copy
     cu_memcpy_2d_v2: unsafe extern "C" fn(*const CudaMemcpy2D) -> CUresult,
+    cu_memcpy_2d_async_v2: unsafe extern "C" fn(*const CudaMemcpy2D, CUstream) -> CUresult,
 
     // Device memory management
     cu_mem_alloc_v2: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
@@ -256,6 +262,8 @@ impl CudaFunctions {
                 cuda_get_device,
                 cu_device_get_uuid: load_sym!(lib_cuda, "cuDeviceGetUuid"),
                 cu_ctx_synchronize: load_sym!(lib_cuda, "cuCtxSynchronize"),
+                cu_stream_create: load_sym!(lib_cuda, "cuStreamCreate"),
+                cu_stream_destroy_v2: load_sym!(lib_cuda, "cuStreamDestroy_v2"),
                 cu_stream_synchronize: load_sym!(lib_cuda, "cuStreamSynchronize"),
                 cu_init: load_sym!(lib_cuda, "cuInit"),
                 cu_device_get: load_sym!(lib_cuda, "cuDeviceGet"),
@@ -265,6 +273,7 @@ impl CudaFunctions {
                 cu_ctx_push_current: load_sym!(lib_cuda, "cuCtxPushCurrent_v2"),
                 cu_ctx_pop_current: load_sym!(lib_cuda, "cuCtxPopCurrent_v2"),
                 cu_memcpy_2d_v2: load_sym!(lib_cuda, "cuMemcpy2D_v2"),
+                cu_memcpy_2d_async_v2: load_sym!(lib_cuda, "cuMemcpy2DAsync_v2"),
                 cu_mem_alloc_v2: load_sym!(lib_cuda, "cuMemAlloc_v2"),
                 cu_mem_free_v2: load_sym!(lib_cuda, "cuMemFree_v2"),
                 cu_mem_get_info_v2: load_sym!(lib_cuda, "cuMemGetInfo_v2"),
@@ -453,6 +462,175 @@ pub(crate) fn default_cuda_device_uuid() -> Result<[u8; 16], CudaInteropError> {
             (cuda.cu_device_get_uuid)(&mut uuid, device),
         )?;
         Ok(uuid.bytes)
+    }
+}
+
+/// RAII guard that pushes CUDA device 0's retained primary context onto the
+/// calling thread's CUDA context stack and restores the previous context on
+/// drop.
+///
+/// `!Send` and `!Sync` because CUDA context stacks are thread-local.
+pub struct CudaContextGuard {
+    _not_send_sync: std::marker::PhantomData<*const ()>,
+}
+
+impl CudaContextGuard {
+    /// Push CUDA device 0's retained primary context onto the calling thread's
+    /// context stack, restoring the previous context when the guard drops.
+    ///
+    /// Use this when calling CUDA driver/runtime APIs (such as `cudaMalloc`,
+    /// TensorRT, or ONNX Runtime) that must share the exact device 0 primary
+    /// context owned by [`CudaStream`] and [`CudaKernel`], even if another CUDA
+    /// context is already active on the thread.
+    pub fn push_primary() -> Result<Self, CudaInteropError> {
+        let cuda = cuda()?;
+        let context = retain_primary_context(cuda)?;
+        // SAFETY: `context` is CUDA device 0's process-wide retained primary
+        // context. `Drop` pops this exact stack frame on the same thread
+        // because `Self` is `!Send`.
+        unsafe {
+            check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(context))?;
+        }
+        Ok(Self {
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for CudaContextGuard {
+    fn drop(&mut self) {
+        let Ok(cuda) = cuda() else {
+            return;
+        };
+        // SAFETY: Matches the successful `cuCtxPushCurrent` in `push_primary`
+        // on the same thread (`!Send`).
+        unsafe {
+            let mut popped = std::ptr::null_mut();
+            let pop = (cuda.cu_ctx_pop_current)(&mut popped);
+            if pop != CUDA_SUCCESS {
+                log::warn!("CudaContextGuard drop: cuCtxPopCurrent failed: {pop}");
+            }
+        }
+    }
+}
+
+/// Owned CUDA stream bound to CUDA device 0's retained primary context.
+///
+/// Created with `CU_STREAM_NON_BLOCKING` via [`CudaStream::new_non_blocking`]
+/// so work enqueued on this stream does not synchronize implicitly with the
+/// legacy default stream.
+///
+/// Creation, synchronization, and `Drop` push and pop device 0's process-wide
+/// primary context so the stream works safely from any thread without replacing
+/// the caller's active CUDA context. Dropping the stream drains in-flight work
+/// with `cuStreamSynchronize` before destroying the handle. Declare `CudaStream`
+/// fields **before** owned device allocations in structs so queued GPU work
+/// completes before those buffers are freed.
+pub struct CudaStream {
+    stream: CUstream,
+    context: CUcontext,
+}
+
+// SAFETY: `CUstream` and `CUcontext` are thread-safe CUDA Driver API handles,
+// and `self.context` is the process-wide retained primary context for device 0.
+// Every method and `Drop` pushes and pops `self.context`, so the stream can be
+// used or dropped safely from any thread without replacing the caller's context.
+unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
+
+impl CudaStream {
+    /// Create a non-blocking CUDA stream (`CU_STREAM_NON_BLOCKING`) on CUDA
+    /// device 0's retained primary context without modifying the calling
+    /// thread's active CUDA context.
+    pub fn new_non_blocking() -> Result<Self, CudaInteropError> {
+        let cuda = cuda()?;
+        let context = retain_primary_context(cuda)?;
+        let mut stream: CUstream = std::ptr::null_mut();
+        // SAFETY: `context` is CUDA device 0's process-wide retained primary
+        // context and `CU_STREAM_NON_BLOCKING` is a valid `CUstream_flags`
+        // value. Always pop the context even on creation failure.
+        unsafe {
+            check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(context))?;
+            let result = (cuda.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING);
+            let mut popped = std::ptr::null_mut();
+            let restore = (cuda.cu_ctx_pop_current)(&mut popped);
+            if let Err(err) = check_cuda("cuStreamCreate", result) {
+                let _ = restore;
+                return Err(err);
+            }
+            if let Err(err) = check_cuda("cuCtxPopCurrent", restore) {
+                if !stream.is_null() && (cuda.cu_ctx_push_current)(context) == CUDA_SUCCESS {
+                    let _ = (cuda.cu_stream_destroy_v2)(stream);
+                    let mut popped = std::ptr::null_mut();
+                    let _ = (cuda.cu_ctx_pop_current)(&mut popped);
+                }
+                return Err(err);
+            }
+        }
+        if stream.is_null() {
+            return Err(CudaInteropError::NotAvailable(
+                "cuStreamCreate returned a null stream handle".into(),
+            ));
+        }
+        Ok(Self { stream, context })
+    }
+
+    /// Borrow the raw `CUstream` handle (ABI-compatible with `cudaStream_t`
+    /// for ONNX Runtime `with_compute_stream` and TensorRT interop).
+    ///
+    /// The returned pointer remains valid while `self` is alive; callers must
+    /// not destroy it.
+    pub fn as_raw(&self) -> *mut c_void {
+        self.stream
+    }
+
+    /// Block until all work previously enqueued on this stream completes.
+    ///
+    /// Pushes the stream's owning context for the wait and always restores the
+    /// caller's prior context.
+    pub fn synchronize(&self) -> Result<(), CudaInteropError> {
+        let cuda = cuda()?;
+        // SAFETY: `self.context` and `self.stream` are valid handles for the
+        // lifetime of `self`. Always pop the context even on synchronization error.
+        unsafe {
+            check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(self.context))?;
+            let result = (cuda.cu_stream_synchronize)(self.stream);
+            let mut popped = std::ptr::null_mut();
+            let restore = (cuda.cu_ctx_pop_current)(&mut popped);
+            check_cuda("cuStreamSynchronize", result)?;
+            check_cuda("cuCtxPopCurrent", restore)
+        }
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        let Ok(cuda) = cuda() else {
+            return;
+        };
+        // SAFETY: `self.context` and `self.stream` remain valid until
+        // `cuStreamDestroy_v2` runs. Push/pop avoids perturbing the dropping
+        // thread's active CUDA context.
+        unsafe {
+            let push = (cuda.cu_ctx_push_current)(self.context);
+            if push != CUDA_SUCCESS {
+                log::warn!("CudaStream drop: cuCtxPushCurrent failed: {push}");
+                return;
+            }
+            let sync = (cuda.cu_stream_synchronize)(self.stream);
+            if sync != CUDA_SUCCESS {
+                log::warn!("CudaStream drop: cuStreamSynchronize failed: {sync}");
+            }
+            let destroy = (cuda.cu_stream_destroy_v2)(self.stream);
+            if destroy != CUDA_SUCCESS {
+                log::warn!("CudaStream drop: cuStreamDestroy_v2 failed: {destroy}");
+            }
+            let mut popped = std::ptr::null_mut();
+            let pop = (cuda.cu_ctx_pop_current)(&mut popped);
+            if pop != CUDA_SUCCESS {
+                log::warn!("CudaStream drop: cuCtxPopCurrent failed: {pop}");
+            }
+        }
     }
 }
 
@@ -659,6 +837,70 @@ pub unsafe fn cuda_memcpy_htod_2d(
     Ok(())
 }
 
+/// Asynchronously copy a 2D region from host memory (CPU) to a CUDA device
+/// pointer on `stream`.
+///
+/// Enqueues `cuMemcpy2DAsync_v2` on `stream`'s owning context without using
+/// the legacy default stream.
+///
+/// # Safety
+/// When `height > 0` and `width_bytes > 0`:
+/// - `dst` must point to a valid, writable CUDA device allocation belonging to
+///   `stream`'s context covering at least
+///   `(height - 1) * dst_pitch + width_bytes` bytes with
+///   `dst_pitch >= width_bytes`.
+/// - The caller must keep `src` alive and unmodified (and `dst` alive) until
+///   [`CudaStream::synchronize`] completes on `stream`.
+pub unsafe fn cuda_memcpy_htod_2d_async(
+    dst: CUdeviceptr,
+    dst_pitch: usize,
+    src: &[u8],
+    src_pitch: usize,
+    width_bytes: usize,
+    height: usize,
+    stream: &CudaStream,
+) -> Result<(), CudaInteropError> {
+    validate_2d_host_bounds(src.len(), src_pitch, width_bytes, height)?;
+    if height == 0 || width_bytes == 0 {
+        return Ok(());
+    }
+    let cuda = cuda()?;
+
+    let desc = CudaMemcpy2D {
+        src_x_in_bytes: 0,
+        src_y: 0,
+        src_memory_type: CU_MEMORYTYPE_HOST,
+        src_host: src.as_ptr().cast(),
+        src_device: 0,
+        src_array: std::ptr::null(),
+        src_pitch,
+        dst_x_in_bytes: 0,
+        dst_y: 0,
+        dst_memory_type: CU_MEMORYTYPE_DEVICE,
+        dst_host: std::ptr::null_mut(),
+        dst_device: dst,
+        dst_array: std::ptr::null(),
+        dst_pitch,
+        width_in_bytes: width_bytes,
+        height,
+    };
+
+    // SAFETY: `stream.context` and `stream.stream` are live handles owned by
+    // `stream`, host bounds were validated above, and the caller upholds the
+    // `src`/`dst` lifetime contract until `stream.synchronize()` completes.
+    unsafe {
+        check_cuda(
+            "cuCtxPushCurrent",
+            (cuda.cu_ctx_push_current)(stream.context),
+        )?;
+        let result = (cuda.cu_memcpy_2d_async_v2)(&desc, stream.stream);
+        let mut popped = std::ptr::null_mut();
+        let restore = (cuda.cu_ctx_pop_current)(&mut popped);
+        check_cuda("cuMemcpy2DAsync_v2 (H2D)", result)?;
+        check_cuda("cuCtxPopCurrent", restore)
+    }
+}
+
 /// Copy a 2D region between CUDA device pointers (GPU-to-GPU, no CPU involved).
 ///
 /// This replaces the CPU round-trip (`av_hwframe_transfer_data` → swscale → upload).
@@ -802,19 +1044,22 @@ pub fn cuda_memset_d8(ptr: CUdeviceptr, value: u8, count: usize) -> Result<(), C
 /// A loaded CUDA kernel (module + function), ready for launch.
 ///
 /// Created from PTX source via [`CudaKernel::from_ptx`]. The module
-/// is unloaded when the kernel is dropped.
+/// is unloaded on its owning context when the kernel is dropped.
 pub struct CudaKernel {
     module: CUmodule,
     function: CUfunction,
+    context: CUcontext,
 }
 
-// SAFETY: CudaKernel holds opaque CUDA handles that are thread-safe
-// when used with proper context management (cuda_ensure_context).
+// SAFETY: `CudaKernel` holds opaque CUDA module, function, and context handles.
+// Launch and drop push/pop `self.context`, so the kernel can be shared and
+// dropped safely across threads.
 unsafe impl Send for CudaKernel {}
 unsafe impl Sync for CudaKernel {}
 
 impl CudaKernel {
-    /// Load a kernel from PTX source.
+    /// Load a kernel from PTX source on CUDA device 0's retained primary
+    /// context without modifying the calling thread's active CUDA context.
     ///
     /// `ptx` must be a null-terminated PTX string. `func_name` is the
     /// `extern "C" __global__` entry point name.
@@ -827,75 +1072,125 @@ impl CudaKernel {
         let c_name = std::ffi::CString::new(func_name)
             .map_err(|_| CudaInteropError::InvalidArgument("invalid kernel name".into()))?;
         let cuda = cuda()?;
+        let context = retain_primary_context(cuda)?;
         let mut module: CUmodule = std::ptr::null_mut();
         let mut function: CUfunction = std::ptr::null_mut();
 
+        // SAFETY: `context` is CUDA device 0's process-wide retained primary
+        // context, and `ptx_cstr` / `c_name` are valid NUL-terminated C strings.
+        // Always pop the context and unload `module` on partial failure.
         unsafe {
-            check_cuda(
+            check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(context))?;
+            let load_res = check_cuda(
                 "cuModuleLoadData",
                 (cuda.cu_module_load_data)(&mut module, ptx_cstr.as_ptr().cast()),
-            )?;
-            if let Err(err) = check_cuda(
-                "cuModuleGetFunction",
-                (cuda.cu_module_get_function)(&mut function, module, c_name.as_ptr()),
-            ) {
-                let _ = (cuda.cu_module_unload)(module);
+            );
+            let func_res = match load_res {
+                Ok(()) => {
+                    let res = check_cuda(
+                        "cuModuleGetFunction",
+                        (cuda.cu_module_get_function)(&mut function, module, c_name.as_ptr()),
+                    );
+                    if res.is_err() {
+                        let _ = (cuda.cu_module_unload)(module);
+                    }
+                    res
+                }
+                Err(err) => Err(err),
+            };
+            let mut popped = std::ptr::null_mut();
+            let restore = (cuda.cu_ctx_pop_current)(&mut popped);
+            func_res?;
+            if let Err(err) = check_cuda("cuCtxPopCurrent", restore) {
+                if (cuda.cu_ctx_push_current)(context) == CUDA_SUCCESS {
+                    let _ = (cuda.cu_module_unload)(module);
+                    let mut popped = std::ptr::null_mut();
+                    let _ = (cuda.cu_ctx_pop_current)(&mut popped);
+                }
                 return Err(err);
             }
         }
 
         log::debug!("CUDA kernel '{func_name}' loaded from PTX");
-        Ok(Self { module, function })
+        Ok(Self {
+            module,
+            function,
+            context,
+        })
     }
 
-    /// Launch the kernel with the given grid/block dimensions and arguments.
+    /// Launch the kernel on `stream` with the given grid/block dimensions and arguments.
+    ///
+    /// Returns [`CudaInteropError::InvalidArgument`] if `stream` belongs to a
+    /// different CUDA context than this kernel's module.
     ///
     /// # Safety
     /// `args` must be an array of pointers to the kernel arguments,
-    /// matching the kernel's parameter list in order and type.
-    pub unsafe fn launch(
+    /// matching the kernel's parameter list in order and type. Any device
+    /// memory referenced by `args` must belong to `stream`'s context and remain
+    /// valid until [`CudaStream::synchronize`] completes on `stream`.
+    pub unsafe fn launch_on_stream(
         &self,
+        stream: &CudaStream,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         shared_mem: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), CudaInteropError> {
-        let cuda = cuda()?;
-        unsafe {
-            check_cuda(
-                "cuLaunchKernel",
-                (cuda.cu_launch_kernel)(
-                    self.function,
-                    grid.0,
-                    grid.1,
-                    grid.2,
-                    block.0,
-                    block.1,
-                    block.2,
-                    shared_mem,
-                    std::ptr::null_mut(), // default stream
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ),
-            )?;
+        if self.context != stream.context {
+            return Err(CudaInteropError::InvalidArgument(
+                "CUDA kernel and stream belong to different contexts".into(),
+            ));
         }
-        Ok(())
+        let cuda = cuda()?;
+        // SAFETY: `self.context` matches `stream.context`, `self.function` and
+        // `stream.stream` are live handles in that context, and the caller
+        // upholds the kernel argument ABI contract. Always pop the context.
+        unsafe {
+            check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(self.context))?;
+            let result = (cuda.cu_launch_kernel)(
+                self.function,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared_mem,
+                stream.stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            let mut popped = std::ptr::null_mut();
+            let restore = (cuda.cu_ctx_pop_current)(&mut popped);
+            check_cuda("cuLaunchKernel", result)?;
+            check_cuda("cuCtxPopCurrent", restore)
+        }
     }
 }
 
 impl Drop for CudaKernel {
     fn drop(&mut self) {
-        if let Ok(cuda) = cuda() {
-            // Ensure a CUDA context is current on this thread before
-            // calling cuModuleUnload. Drop may run on a different thread
-            // than the one that created the module (e.g., after the decode
-            // thread's context was popped).
-            if let Err(e) = cuda_ensure_context() {
-                log::warn!("CudaKernel drop: failed to set CUDA context: {e}");
+        let Ok(cuda) = cuda() else {
+            return;
+        };
+        // SAFETY: `self.context` and `self.module` are valid handles until
+        // `cuModuleUnload` runs. Push/pop avoids perturbing the dropping
+        // thread's active CUDA context.
+        unsafe {
+            let push = (cuda.cu_ctx_push_current)(self.context);
+            if push != CUDA_SUCCESS {
+                log::warn!("CudaKernel drop: cuCtxPushCurrent failed: {push}");
                 return;
             }
-            unsafe {
-                let _ = (cuda.cu_module_unload)(self.module);
+            let unload = (cuda.cu_module_unload)(self.module);
+            if unload != CUDA_SUCCESS {
+                log::warn!("CudaKernel drop: cuModuleUnload failed: {unload}");
+            }
+            let mut popped = std::ptr::null_mut();
+            let pop = (cuda.cu_ctx_pop_current)(&mut popped);
+            if pop != CUDA_SUCCESS {
+                log::warn!("CudaKernel drop: cuCtxPopCurrent failed: {pop}");
             }
         }
     }
@@ -967,5 +1262,150 @@ mod tests {
             CudaKernel::from_ptx(b".version 7.0\0", "bad\0name"),
             Err(CudaInteropError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn non_blocking_stream_async_2d_copy_and_ptx_kernel_roundtrip() {
+        if !is_cuda_available() {
+            return;
+        }
+
+        struct DeviceBuf(CUdeviceptr);
+        impl DeviceBuf {
+            fn alloc(bytes: usize) -> Self {
+                Self(cuda_mem_alloc(bytes).expect("cuMemAlloc_v2"))
+            }
+        }
+        impl Drop for DeviceBuf {
+            fn drop(&mut self) {
+                let _ = cuda_mem_free(self.0);
+            }
+        }
+
+        const ADD_ONE_PTX: &[u8] = b"
+.version 7.0
+.target sm_50
+.address_size 64
+
+.visible .entry add_one_bytes(
+    .param .u64 ptr,
+    .param .u32 count
+)
+{
+    .reg .u32 %idx, %n;
+    .reg .u64 %base, %addr;
+    .reg .u16 %val;
+    .reg .pred %p;
+
+    mov.u32 %idx, %tid.x;
+    ld.param.u32 %n, [count];
+    setp.ge.u32 %p, %idx, %n;
+    @%p bra done;
+
+    ld.param.u64 %base, [ptr];
+    cvt.u64.u32 %addr, %idx;
+    add.u64 %addr, %base, %addr;
+    ld.global.u8 %val, [%addr];
+    add.u16 %val, %val, 1;
+    st.global.u8 [%addr], %val;
+
+done:
+    ret;
+}
+\0";
+
+        // Create stream and kernel on a thread with no prior context binding,
+        // skipping cleanly if the driver loads without any visible CUDA device.
+        let stream = match CudaStream::new_non_blocking() {
+            Ok(stream) => stream,
+            Err(CudaInteropError::CudaError {
+                function: "cuInit" | "cuDeviceGet",
+                ..
+            }) => return,
+            Err(err) => panic!("create non-blocking CUDA stream: {err}"),
+        };
+        assert!(!stream.as_raw().is_null());
+        stream.synchronize().expect("empty stream synchronize");
+        let kernel = CudaKernel::from_ptx(ADD_ONE_PTX, "add_one_bytes").expect("load PTX kernel");
+
+        // Validate async 2D copy argument checking and empty-copy no-op.
+        // SAFETY: invalid host bounds and empty copies return before dereferencing dst.
+        unsafe {
+            assert!(matches!(
+                cuda_memcpy_htod_2d_async(0, 16, &[0u8; 1], 16, 16, 2, &stream),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(cuda_memcpy_htod_2d_async(0, 16, &[], 0, 0, 2, &stream).is_ok());
+        }
+
+        // Tiny allocation (64 bytes): 4 rows x 8 bytes copied from a pitched host buffer (pitch 12)
+        // into a pitched device buffer (pitch 16), then incremented in place by a PTX kernel.
+        const WIDTH: usize = 8;
+        const HEIGHT: usize = 4;
+        const SRC_PITCH: usize = 12;
+        const DST_PITCH: usize = 16;
+
+        let _ctx = CudaContextGuard::push_primary().expect("push primary CUDA context");
+        let buf = DeviceBuf::alloc(DST_PITCH * HEIGHT);
+        let mut host_src = vec![0xAAu8; SRC_PITCH * HEIGHT];
+        for row in 0..HEIGHT {
+            for col in 0..WIDTH {
+                host_src[row * SRC_PITCH + col] = (row * 16 + col) as u8;
+            }
+        }
+        // Drop `stream` first (draining async work) before `host_src`, `buf`, and `_ctx`.
+        let stream = stream;
+
+        // SAFETY: `buf` covers `DST_PITCH * HEIGHT` bytes in `stream`'s context and
+        // `host_src` remains live until `stream.synchronize()` completes below.
+        unsafe {
+            cuda_memcpy_htod_2d_async(
+                buf.0, DST_PITCH, &host_src, SRC_PITCH, WIDTH, HEIGHT, &stream,
+            )
+            .expect("cuda_memcpy_htod_2d_async");
+        }
+        stream.synchronize().expect("sync after async H2D");
+
+        let mut after_copy = vec![0u8; WIDTH * HEIGHT];
+        // SAFETY: `after_copy` has `WIDTH * HEIGHT` bytes matching `buf`'s 2D copy region.
+        unsafe {
+            cuda_2d_copy_dtoh(&mut after_copy, WIDTH, buf.0, DST_PITCH, WIDTH, HEIGHT)
+                .expect("D2H verify copy");
+        }
+        for row in 0..HEIGHT {
+            for col in 0..WIDTH {
+                assert_eq!(after_copy[row * WIDTH + col], (row * 16 + col) as u8);
+            }
+        }
+
+        // Launch PTX kernel on the non-blocking stream over the entire 64-byte device buffer.
+        let mut ptr_arg = buf.0;
+        let mut count_arg = (DST_PITCH * HEIGHT) as u32;
+        let mut args: [*mut c_void; 2] = [
+            (&mut ptr_arg as *mut u64).cast(),
+            (&mut count_arg as *mut u32).cast(),
+        ];
+        // SAFETY: `args` matches `add_one_bytes(u64 ptr, u32 count)` and `buf` covers `count_arg` bytes.
+        unsafe {
+            kernel
+                .launch_on_stream(&stream, (1, 1, 1), (64, 1, 1), 0, &mut args)
+                .expect("launch_on_stream");
+        }
+        stream.synchronize().expect("sync after kernel launch");
+
+        let mut after_kernel = vec![0u8; WIDTH * HEIGHT];
+        // SAFETY: `after_kernel` matches the 2D region in `buf`, and `stream` has drained.
+        unsafe {
+            cuda_2d_copy_dtoh(&mut after_kernel, WIDTH, buf.0, DST_PITCH, WIDTH, HEIGHT)
+                .expect("D2H verify kernel");
+        }
+        for row in 0..HEIGHT {
+            for col in 0..WIDTH {
+                assert_eq!(
+                    after_kernel[row * WIDTH + col],
+                    ((row * 16 + col) as u8).wrapping_add(1)
+                );
+            }
+        }
     }
 }

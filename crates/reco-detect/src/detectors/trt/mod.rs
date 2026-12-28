@@ -19,10 +19,10 @@ use reco_core::detect::detector::{
 };
 use reco_core::geometry::CameraIndex;
 use reco_interop::cuda::{
-    CUdeviceptr, cuda_ensure_context, cuda_memcpy_htod_2d, is_cuda_available,
+    CUdeviceptr, CudaContextGuard, CudaStream, cuda_memcpy_htod_2d_async, is_cuda_available,
 };
 
-use self::cuda::{CudaBuffer, CudaStream};
+use self::cuda::CudaBuffer;
 use self::engine::{ModelLayout, TrtContext, TrtEngine};
 use crate::{cuda_kernels, letterbox::Letterbox};
 
@@ -126,7 +126,7 @@ impl TrtGpuDetector {
         if !is_cuda_available() {
             return Ok(None);
         }
-        cuda_ensure_context()?;
+        let _ctx = CudaContextGuard::push_primary()?;
         let engine = TrtEngine::from_file(engine_path.as_ref())?;
         let model = ModelLayout::new(&engine.bindings()?)?;
         let inputs = source_sizes
@@ -134,7 +134,7 @@ impl TrtGpuDetector {
             .map(|&size| InputLayout::new(size, model.size))
             .collect::<Result<Vec<_>>>()?;
         let mut detector = Self {
-            stream: CudaStream::new()?,
+            stream: CudaStream::new_non_blocking()?,
             context: engine.into_context()?,
             tensor: CudaBuffer::new(model.input_bytes)?,
             output: CudaBuffer::new(model.output_elements * size_of::<f32>())?,
@@ -150,7 +150,7 @@ impl TrtGpuDetector {
             confidence_threshold,
             labels,
         };
-        detector.tensor.fill(0, detector.stream.as_ptr())?;
+        detector.tensor.fill(0, &detector.stream)?;
         detector.infer()?;
         Ok(Some(detector))
     }
@@ -216,8 +216,22 @@ impl TrtGpuDetector {
             }
             let y = self.p010.as_ref().unwrap().ptr();
             let uv = y + self.max_pixels as u64;
-            cuda_kernels::p010_plane_to_nv12(frame.y_ptr, frame.y_pitch, y, width, height)?;
-            cuda_kernels::p010_plane_to_nv12(frame.uv_ptr, frame.uv_pitch, uv, width, height / 2)?;
+            cuda_kernels::p010_plane_to_nv12(
+                frame.y_ptr,
+                frame.y_pitch,
+                y,
+                width,
+                height,
+                &self.stream,
+            )?;
+            cuda_kernels::p010_plane_to_nv12(
+                frame.uv_ptr,
+                frame.uv_pitch,
+                uv,
+                width,
+                height / 2,
+                &self.stream,
+            )?;
             (y, width, uv, width)
         } else {
             (
@@ -243,6 +257,7 @@ impl TrtGpuDetector {
             layout.letterbox.scale,
             frame.rotation,
             frame.is_full_range,
+            &self.stream,
         )?;
         Ok(())
     }
@@ -261,6 +276,7 @@ impl TrtGpuDetector {
             layout.letterbox.pad_x,
             layout.letterbox.pad_y,
             layout.letterbox.scale,
+            &self.stream,
         )?;
         Ok(())
     }
@@ -280,6 +296,7 @@ impl TrtGpuDetector {
             0,
             0,
             1.0,
+            &self.stream,
         )?;
         Ok(())
     }
@@ -302,27 +319,34 @@ impl TrtGpuDetector {
                 }
                 let y_ptr = self.upload_nv12.as_ref().unwrap().ptr();
                 let uv_ptr = y_ptr + self.max_pixels as u64;
-                // SAFETY: `upload_nv12` holds `self.max_pixels * 3 / 2` bytes (`>= pixels * 3 / 2`).
-                unsafe {
-                    cuda_memcpy_htod_2d(
+                // SAFETY: `upload_nv12` holds `self.max_pixels * 3 / 2` bytes (`>= pixels * 3 / 2`),
+                // and `self.stream.synchronize()` below drains both copies before returning.
+                let copy_result = unsafe {
+                    cuda_memcpy_htod_2d_async(
                         y_ptr,
                         width as usize,
                         raw.y,
                         width as usize,
                         width as usize,
                         height as usize,
-                    )?;
-                    cuda_memcpy_htod_2d(
-                        uv_ptr,
-                        width as usize,
-                        uv,
-                        width as usize,
-                        width as usize,
-                        height as usize / 2,
-                    )?;
-                }
+                        &self.stream,
+                    )
+                    .and_then(|()| {
+                        cuda_memcpy_htod_2d_async(
+                            uv_ptr,
+                            width as usize,
+                            uv,
+                            width as usize,
+                            width as usize,
+                            height as usize / 2,
+                            &self.stream,
+                        )
+                    })
+                };
                 // Ensure pageable DMA completes before kernel reads or returning on error.
-                cuda::synchronize(std::ptr::null_mut())?;
+                let sync_result = self.stream.synchronize();
+                copy_result?;
+                sync_result?;
                 self.preprocess_nv12(
                     layout,
                     &CudaNv12Frame {
@@ -347,11 +371,22 @@ impl TrtGpuDetector {
                     self.upload_rgba = Some(CudaBuffer::new(self.max_pixels * 4)?);
                 }
                 let ptr = self.upload_rgba.as_ref().unwrap().ptr();
-                // SAFETY: `upload_rgba` holds `self.max_pixels * 4` bytes (`>= pitch * height`).
-                unsafe {
-                    cuda_memcpy_htod_2d(ptr, pitch, data, pitch, pitch, height as usize)?;
-                }
-                cuda::synchronize(std::ptr::null_mut())?;
+                // SAFETY: `upload_rgba` holds `self.max_pixels * 4` bytes (`>= pitch * height`),
+                // and `self.stream.synchronize()` below drains the copy before returning.
+                let copy_result = unsafe {
+                    cuda_memcpy_htod_2d_async(
+                        ptr,
+                        pitch,
+                        data,
+                        pitch,
+                        pitch,
+                        height as usize,
+                        &self.stream,
+                    )
+                };
+                let sync_result = self.stream.synchronize();
+                copy_result?;
+                sync_result?;
                 self.preprocess_rgba(layout, ptr, pitch)
             }
             DetectorFrame::CudaRgba { ptr, pitch, .. } => {
@@ -420,9 +455,14 @@ impl Detector for TrtGpuDetector {
         };
         let mut run = || -> Result<Vec<Detection>> {
             let layout = self.layout(camera, size)?;
-            cuda_ensure_context()?;
-            self.preprocess(layout, frame)?;
-            self.infer()?;
+            let _ctx = CudaContextGuard::push_primary()?;
+            let result = self.preprocess(layout, frame).and_then(|()| self.infer());
+            if result.is_err() {
+                // Drain any enqueued preprocessing or inference work before returning
+                // so callers can safely reuse or drop borrowed frame buffers.
+                let _ = self.stream.synchronize();
+            }
+            result?;
             Ok(super::postprocess(
                 &self.output_host,
                 self.model.output_elements / 6,

@@ -165,10 +165,24 @@ fn reuses_one_surface_with_clean_padding_and_thread_local_setup() {
                 .transform((&mut value as *mut u8).cast(), layout)
                 .unwrap();
         }
+        let _ctx = reco_interop::cuda::CudaContextGuard::push_primary().unwrap();
         let output = CudaBuffer::new(3 * 16 * 16 * 4).unwrap();
-        crate::cuda_kernels::rgba_to_rgb_chw(ptr, pitch, output.ptr(), 16, 16, 16, 16, 0, 0, 1.0)
-            .unwrap();
-        let stream = crate::detectors::trt::cuda::CudaStream::new().unwrap();
+        let stream = reco_interop::cuda::CudaStream::new_non_blocking().unwrap();
+        reco_interop::cuda::cuda_synchronize().unwrap();
+        crate::cuda_kernels::rgba_to_rgb_chw(
+            ptr,
+            pitch,
+            output.ptr(),
+            16,
+            16,
+            16,
+            16,
+            0,
+            0,
+            1.0,
+            &stream,
+        )
+        .unwrap();
         let mut pixels = vec![0.0; 3 * 16 * 16];
         output.copy_to_host(&mut pixels, &stream).unwrap();
         for y in 0..16 {

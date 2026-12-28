@@ -25,10 +25,10 @@
 mod driver;
 #[cfg(feature = "gpu")]
 pub use driver::{
-    CUdeviceptr, CudaInteropError, CudaKernel, cuda_2d_copy, cuda_2d_copy_dtoh,
-    cuda_ensure_context, cuda_mem_alloc, cuda_mem_free, cuda_mem_get_info, cuda_memcpy_dtoh,
-    cuda_memcpy_htod_2d, cuda_memset_d8, cuda_synchronize, cuda_wait_stream, get_cuda_device_uuid,
-    is_cuda_available,
+    CUdeviceptr, CudaContextGuard, CudaInteropError, CudaKernel, CudaStream, cuda_2d_copy,
+    cuda_2d_copy_dtoh, cuda_ensure_context, cuda_mem_alloc, cuda_mem_free, cuda_mem_get_info,
+    cuda_memcpy_dtoh, cuda_memcpy_htod_2d, cuda_memcpy_htod_2d_async, cuda_memset_d8,
+    cuda_synchronize, cuda_wait_stream, get_cuda_device_uuid, is_cuda_available,
 };
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 pub(crate) use driver::{CudaImageMemory, default_cuda_device_uuid};

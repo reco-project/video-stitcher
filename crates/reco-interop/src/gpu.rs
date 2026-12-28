@@ -897,6 +897,34 @@ impl GpuContext {
         }
     }
 
+    /// Raw DXGI enumeration index of the active DirectX 12 hardware adapter,
+    /// or `None` on non-DX12 backends, software/WARP adapters, non-Windows
+    /// platforms, or if DXGI enumeration fails.
+    pub fn dxgi_adapter_index(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.is_software_adapter() {
+                return None;
+            }
+            let luid = self.dx12_adapter_luid()?;
+            match crate::d3d11::dxgi_adapter_index_for_luid(luid) {
+                Ok(Some(idx)) => Some(idx),
+                Ok(None) => {
+                    log::warn!("No hardware DXGI adapter matches DX12 LUID {luid}");
+                    None
+                }
+                Err(err) => {
+                    log::warn!("DXGI adapter enumeration failed for DX12 LUID {luid}: {err}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     /// Whether this GPU context matches the default CUDA device for Linux CUDA/Vulkan zero-copy.
     pub fn supports_cuda_zero_copy(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -1658,6 +1686,29 @@ mod tests {
         );
         assert_eq!(find_dxgi_adapter_index_by_luid(&sw_first, warp), None);
         assert_eq!(find_dxgi_adapter_index_by_luid(&[], dgpu), None);
+    }
+
+    #[test]
+    fn dxgi_adapter_index_matches_backend_and_platform() {
+        let Some(gpu) = test_support::gpu_or_skip() else {
+            return;
+        };
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(gpu.dxgi_adapter_index(), None);
+        #[cfg(target_os = "windows")]
+        {
+            if !gpu.is_dx12() || gpu.is_software_adapter() {
+                assert_eq!(gpu.dxgi_adapter_index(), None);
+            } else {
+                let luid = gpu
+                    .dx12_adapter_luid()
+                    .expect("DX12 hardware context must report adapter LUID");
+                let expected =
+                    crate::d3d11::dxgi_adapter_index_for_luid(luid).expect("DXGI enumeration");
+                assert_eq!(gpu.dxgi_adapter_index(), expected);
+                assert!(expected.is_some());
+            }
+        }
     }
 
     #[test]
