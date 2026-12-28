@@ -9,7 +9,7 @@ use std::sync::{
 
 use crossbeam_channel::Sender;
 use ffmpeg_next::ffi;
-use reco_core::calibration::FrameSync;
+use reco_core::calibration::PairingSchedule;
 use reco_core::source::{AnalysisFrame, FrameSet, SourceError, SourceFrame};
 
 use crate::FileInput;
@@ -387,7 +387,7 @@ const MAX_SEEK_ATTEMPTS: usize = 8;
 
 pub(super) struct DecodeInputs {
     pub(super) backend: Backend,
-    sync: FrameSync,
+    schedule: PairingSchedule,
     cameras: Vec<Input>,
     upstream_counters: Arc<DecodeCounters>,
     interrupted: Mutex<Option<Arc<AtomicBool>>>,
@@ -403,7 +403,7 @@ impl DecodeInputs {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         inputs: &[FileInput],
-        sync: FrameSync,
+        schedule: PairingSchedule,
         backend: Backend,
         probe_seekable: &[bool],
         exact_counts: &[Vec<Option<u64>>],
@@ -415,7 +415,7 @@ impl DecodeInputs {
     ) -> Self {
         Self {
             backend,
-            sync,
+            schedule,
             cameras: inputs
                 .iter()
                 .enumerate()
@@ -494,7 +494,7 @@ impl DecodeInputs {
         crate::packet_ring::DualCursorRing::open(
             &inputs,
             &expectations,
-            self.sync,
+            self.schedule.clone(),
             start_aligned,
             max_bytes,
             analysis_stride,
@@ -566,8 +566,8 @@ impl DecodeInputs {
     }
 
     fn can_locate_target(&self, camera: usize, target: u64) -> bool {
-        self.sync
-            .camera_frame(self.cameras.len(), camera, target)
+        self.schedule
+            .camera_frame(camera, target)
             .and_then(|frame| self.cameras[camera].locate_segment(frame))
             .is_some()
     }
@@ -700,8 +700,8 @@ impl DecodeInputs {
     ) -> Result<(), SourceError> {
         let cam_count = self.cameras.len();
         let needs_seek = (0..cam_count).any(|cam| {
-            self.sync
-                .camera_frame(cam_count, cam, target)
+            self.schedule
+                .camera_frame(cam, target)
                 .is_some_and(|frame| frame > 0)
         });
         let fast = needs_seek
@@ -740,9 +740,8 @@ impl DecodeInputs {
         stop: &Cancel,
         stage: Stage<T>,
     ) -> Result<(), DecodeError> {
-        let cam_count = self.cameras.len();
         let input = &self.cameras[index];
-        let target_raw = self.sync.camera_frame(cam_count, index, target);
+        let target_raw = self.schedule.camera_frame(index, target);
         let (start_segment, local_frame) = if fast {
             let frame = target_raw.expect("fast seek validated target_raw");
             input.locate_segment(frame).unwrap_or((0, frame))
@@ -841,7 +840,7 @@ impl DecodeInputs {
             && chain.decoder().is_seekable();
 
         while !self.is_stopped(stop) {
-            let Some(want_raw) = self.sync.camera_frame(cam_count, index, aligned_frame) else {
+            let Some(want_raw) = self.schedule.camera_frame(index, aligned_frame) else {
                 break;
             };
             let is_skipped = aligned_frame >= target
@@ -945,7 +944,7 @@ impl DecodeInputs {
     /// to skip decoding unused inter-frame tails between due analysis frames.
     ///
     /// Strict guards guarantee exact frame-ordinal parity with dense Pass 1 across
-    /// both zero and non-zero `sync_drift_ppm` (`FrameSync::camera_frame` is monotonic):
+    /// both zero and non-zero `sync_drift_ppm` (`PairingSchedule::camera_frame` is monotonic):
     /// - requires exact indexed frame counts through the current segment,
     /// - stays strictly inside the current segment (never skipping EOF or segment joins),
     /// - requires zero B-frame reorder delay (`!has_b_frames()`),
@@ -975,8 +974,7 @@ impl DecodeInputs {
         }
         let seg_idx = chain.current;
         let Some(plan) = plan_sparse_keyframe_jump(
-            &self.sync,
-            self.cameras.len(),
+            &self.schedule,
             index,
             input.indexed_segments.get(seg_idx).copied().flatten(),
             seg_start_raw,
@@ -1318,12 +1316,11 @@ struct SparseJumpPlan {
 /// Decide whether skipping to a keyframe before the next due analysis tick is
 /// eligible and profitable inside `seg_idx`, returning the exact jump target.
 ///
-/// Works identically for zero and non-zero `sync.drift_ppm()` because
-/// [`FrameSync::camera_frame`] is monotonic (`want_raw <= kf_raw <= next_due_raw`).
+/// Works identically for zero and non-zero drift and mixed-FPS ratios because
+/// [`PairingSchedule::camera_frame`] is monotonic (`want_raw <= kf_raw <= next_due_raw`).
 #[allow(clippy::too_many_arguments)]
 fn plan_sparse_keyframe_jump(
-    sync: &FrameSync,
-    cam_count: usize,
+    schedule: &PairingSchedule,
     camera_index: usize,
     seg_total: Option<u64>,
     seg_start_raw: u64,
@@ -1342,7 +1339,7 @@ fn plan_sparse_keyframe_jump(
         .checked_add(1)
         .and_then(|k| k.checked_mul(stride))
         .and_then(|delta| target.checked_add(delta))?;
-    let next_due_raw = sync.camera_frame(cam_count, camera_index, next_due_aligned)?;
+    let next_due_raw = schedule.camera_frame(camera_index, next_due_aligned)?;
     let local_next_due = next_due_raw.checked_sub(seg_start_raw)?;
     if local_next_due >= seg_total {
         return None;

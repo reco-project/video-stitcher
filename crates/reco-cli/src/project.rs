@@ -672,7 +672,7 @@ fn run_inspect(args: InspectArgs) -> anyhow::Result<()> {
             "chapters_per_camera": chapter_counts,
             "calibration": res.calibration.as_ref().map(|p| p.display().to_string()),
             "sync": res.sync().map(|s| serde_json::json!({
-                "offset": s.offset(),
+                "offset_us": s.offset_us(),
                 "drift_ppm": s.drift_ppm(),
             })),
             "audio": format!("{:?}", res.audio),
@@ -750,8 +750,9 @@ fn run_inspect(args: InspectArgs) -> anyhow::Result<()> {
             }
             if let Some(sync) = res.sync() {
                 println!(
-                    "    Sync: offset={} frames, drift={:.2} ppm",
-                    sync.offset(),
+                    "    Sync: offset={:+.3} ms ({} us), drift={:.2} ppm",
+                    sync.offset_ms(),
+                    sync.offset_us(),
                     sync.drift_ppm()
                 );
             }

@@ -699,9 +699,16 @@ mod tests {
         }
 
         let input = FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
+        let rate =
+            reco_io::FileSource::open_host(std::slice::from_ref(&input), FrameSync::ZERO, true)
+                .unwrap()
+                .info()
+                .fps_rational
+                .map(|(n, d)| (n as u32, d as u32))
+                .unwrap_or((30, 1));
         for (cameras, offset) in [(1, 0), (2, -3), (2, 3), (3, 0)] {
             let inputs = vec![input.clone(); cameras];
-            let sync = FrameSync::with_offset(offset);
+            let sync = FrameSync::from_frames(offset, rate, 0.0).unwrap();
             let mut oracle = reco_io::FileSource::open_host(&inputs, sync, false).unwrap();
             let expected: Vec<_> = (0..24)
                 .map(|_| fingerprint(&oracle.next_frame().unwrap().unwrap().images))
@@ -931,28 +938,19 @@ mod tests {
         let before = first_y(&playback).to_vec();
         let index = playback.frame_index();
         let total = playback.total_frames();
-        let past_end = (total.unwrap() * 2 + 1) as i64;
+        let past_end =
+            FrameSync::with_offset_us(reco_core::calibration::MAX_SYNC_OFFSET_US).unwrap();
         // The probe rejects a missing segment before the candidate starts.
         let broken = FileInput::from_segments(vec![path, missing]).unwrap();
         let error = playback
-            .open(
-                &[input.clone(), broken],
-                None,
-                FrameSync::with_offset(past_end),
-                &cleanup,
-            )
+            .open(&[input.clone(), broken], None, past_end, &cleanup)
             .unwrap_err();
         assert!(matches!(error, SourceError::Init { .. }), "{error}");
         assert_eq!(playback.frame_index(), index);
         assert_eq!(playback.total_frames(), total);
         assert_eq!(first_y(&playback), before);
         let error = playback
-            .open(
-                &[input.clone(), input.clone()],
-                None,
-                FrameSync::with_offset(past_end),
-                &cleanup,
-            )
+            .open(&[input.clone(), input.clone()], None, past_end, &cleanup)
             .unwrap_err();
         assert!(matches!(error, SourceError::Read { .. }), "{error}");
         assert_eq!(first_y(&playback), before);
@@ -961,7 +959,7 @@ mod tests {
             .open(
                 &[input.clone(), input.clone()],
                 None,
-                FrameSync::with_offset(1),
+                FrameSync::with_offset_us(33_333).unwrap(),
                 &cleanup,
             )
             .unwrap();

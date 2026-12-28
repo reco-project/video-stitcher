@@ -9,7 +9,6 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
     }
     let mut source = FileSource::new(
         &[],
-        FrameSync::ZERO,
         Probe {
             info: SourceInfo {
                 layout: StreamLayout::separate(vec![(2, 2); 2]),
@@ -39,7 +38,7 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
             #[cfg(feature = "gpu")]
             hw_decode_failed: false,
             rotations: vec![0],
-            camera_fps: vec![],
+            schedule: PairingSchedule::identity(2),
             counts: vec![],
             exact_counts: vec![],
             seekable: vec![],
@@ -218,24 +217,25 @@ const FAST_H264: &[(&str, &str)] = &[
 #[test]
 fn segment_counts_polling_errors_eof_and_forward_seek_contracts() {
     let counts = vec![Some(vec![10, 30, 20]), Some(vec![40, 30])];
-    assert_eq!(frame_set_count(&counts, FrameSync::ZERO), Some(60));
+    let sched_30 = |frames: i64| {
+        PairingSchedule::new(
+            &[(30, 1), (30, 1)],
+            FrameSync::from_frames(frames, (30, 1), 0.0).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(frame_set_count(&counts, &sched_30(0)), Some(60));
+    assert_eq!(frame_set_count(&counts, &sched_30(20)), Some(50));
+    assert_eq!(frame_set_count(&counts, &sched_30(-20)), Some(40));
     assert_eq!(
-        frame_set_count(&counts, FrameSync::with_offset(20)),
-        Some(50)
-    );
-    assert_eq!(
-        frame_set_count(&counts, FrameSync::with_offset(-20)),
-        Some(40)
-    );
-    assert_eq!(
-        frame_set_count(&[Some(vec![10]), None], FrameSync::ZERO),
+        frame_set_count(&[Some(vec![10]), None], &PairingSchedule::identity(2)),
         None
     );
     assert_eq!(
-        frame_set_count(&[Some(vec![u64::MAX, 1])], FrameSync::ZERO),
+        frame_set_count(&[Some(vec![u64::MAX, 1])], &PairingSchedule::identity(1)),
         None
     );
-    assert_eq!(frame_set_count(&[], FrameSync::ZERO), None);
+    assert_eq!(frame_set_count(&[], &PairingSchedule::identity(0)), None);
 
     let mut cached = mock_source(vec![]);
     cached.probe.counts = vec![Some(vec![100, 300, 200]), None];
@@ -385,7 +385,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
 
     let mut source = FileSource::open_host(
         &[FileInput::single(left.clone()), FileInput::single(right)],
-        FrameSync::with_offset(2),
+        FrameSync::from_frames(2, (30, 1), 0.0).unwrap(),
         true,
     )
     .unwrap();
@@ -432,7 +432,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
     let url = std::path::PathBuf::from(format!("http://{addr}/cam0.mkv"));
     let inputs = Arc::new(DecodeInputs::new(
         &[FileInput::single(url)],
-        FrameSync::ZERO,
+        PairingSchedule::identity(1),
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
@@ -571,8 +571,12 @@ fn keyframe_fast_seek_cfr_vfr_nonzero_start_chained_and_fmp4() {
         })
         .collect();
     let chain = FileInput::from_segments(segs.clone()).unwrap();
-    let mut src =
-        FileSource::open_host(&[chain.clone(), chain], FrameSync::with_offset(5), true).unwrap();
+    let mut src = FileSource::open_host(
+        &[chain.clone(), chain],
+        FrameSync::from_frames(5, (30, 1), 0.0).unwrap(),
+        true,
+    )
+    .unwrap();
     src.seek(310).unwrap();
     let f = src.next_frame().unwrap().unwrap();
     assert_eq!((decode_index(&f, 0), decode_index(&f, 1)), (310, 315));
@@ -889,8 +893,12 @@ fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
     ];
     for ppm in [0.0, 500.0] {
         let sync = FrameSync::new(0, ppm).unwrap();
+        let schedule = PairingSchedule::new(&[(60, 1), (60, 1)], sync).unwrap();
         let (_, expected) = drain_sequential_oracle(&inputs, sync);
-        assert_eq!(expected.len() as u64, sync.aligned_frame_count(1134, 1034));
+        assert_eq!(
+            expected.len() as u64,
+            schedule.aligned_frame_count(&[1134, 1034])
+        );
         // A fresh source cannot use chapter lengths learned by the sequential read.
         for target in [1000, expected.len()] {
             let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
@@ -1803,8 +1811,42 @@ fn chained_frame_rate_mismatch_is_checked_on_open() {
     ));
     for rate in [(60000, 1001), (119, 2)] {
         write_chapter(&second, 7, 1, rate);
-        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        // Single-camera chains keep the <= 0.5 fps chapter tolerance (with a warning).
+        let mono_chain =
+            FileInput::from_segments(vec![inputs[1].first().to_owned(), second.clone()]).unwrap();
+        FileSource::open_host(&[mono_chain], FrameSync::ZERO, true).unwrap();
         assert!(inspect_recordings(&inputs)[1].recording_warnings[1].contains("frame rate"));
+
+        // Multi-camera chains require <= 1 ppm chapter uniformity regardless of chapter order,
+        // so `[60] + [60, 59.5]` and `[60] + [59.5, 60]` both reject symmetrically.
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("inconsistent frame rates")
+        ));
+        let reversed = [
+            inputs[0].clone(),
+            FileInput::from_segments(vec![second.clone(), inputs[1].first().to_owned()]).unwrap(),
+        ];
+        assert!(matches!(
+            FileSource::open_host(&reversed, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("inconsistent frame rates")
+        ));
+    }
+
+    // Equivalent container rates within exact 1.0 ppm (30000/1001 vs 2997/100) stay accepted
+    // in either chapter order for multi-camera chains.
+    let ntsc_left = dir.path().join("ntsc_left.mp4");
+    let ntsc_a = dir.path().join("ntsc_a.mp4");
+    let ntsc_b = dir.path().join("ntsc_b.mp4");
+    write_chapter(&ntsc_left, 8, 0, (30000, 1001));
+    write_chapter(&ntsc_a, 2, 0, (30000, 1001));
+    write_chapter(&ntsc_b, 6, 2, (2997, 100));
+    for order in [vec![ntsc_a.clone(), ntsc_b.clone()], vec![ntsc_b, ntsc_a]] {
+        let pair = [
+            FileInput::single(ntsc_left.clone()),
+            FileInput::from_segments(order).unwrap(),
+        ];
+        FileSource::open_host(&pair, FrameSync::ZERO, true).unwrap();
     }
 }
 
@@ -1831,8 +1873,9 @@ fn stereo_drift_slip_drops_repeats_and_seeks_consistently() {
     let inputs = [FileInput::single(left), FileInput::single(right)];
 
     for (offset, drift_ppm) in [(3_i64, 10_000.0_f64), (-4_i64, -10_000.0_f64)] {
-        let sync = FrameSync::new(offset, drift_ppm).unwrap();
-        let expected_total = sync.aligned_frame_count(TOTAL as u64, TOTAL as u64);
+        let sync = FrameSync::from_frames(offset, (30, 1), drift_ppm).unwrap();
+        let schedule = PairingSchedule::new(&[(30, 1), (30, 1)], sync).unwrap();
+        let expected_total = schedule.aligned_frame_count(&[TOTAL as u64, TOTAL as u64]);
         let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
         assert_eq!(src.total_frames(), Some(expected_total));
 
@@ -1842,8 +1885,8 @@ fn stereo_drift_slip_drops_repeats_and_seeks_consistently() {
         }
         assert_eq!(pairs.len() as u64, expected_total);
         for (n, &(l, r)) in pairs.iter().enumerate() {
-            assert_eq!(l, sync.camera_frame(2, 0, n as u64).unwrap());
-            assert_eq!(r, sync.camera_frame(2, 1, n as u64).unwrap());
+            assert_eq!(l, schedule.camera_frame(0, n as u64).unwrap());
+            assert_eq!(r, schedule.camera_frame(1, n as u64).unwrap());
         }
         assert_eq!(
             pairs[50].1 - pairs[49].1,
@@ -2043,7 +2086,7 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         matrix: Default::default(),
         color: Default::default(),
         rotations: vec![0; is_10bit.len()],
-        camera_fps: vec![Some(30.0); is_10bit.len()],
+        schedule: PairingSchedule::new(&vec![(30, 1); is_10bit.len()], FrameSync::ZERO).unwrap(),
         counts: vec![Some(vec![4]); is_10bit.len()],
         exact_counts: vec![vec![Some(4)]; is_10bit.len()],
         seekable: vec![true; is_10bit.len()],
@@ -2471,8 +2514,9 @@ fn stereo_sync_offset_fast_seeks_at_target_zero_and_matches_sequential() {
         (90_i64, 10_000.0_f64),
         (-90_i64, -10_000.0_f64),
     ] {
-        let sync = FrameSync::new(offset, drift_ppm).unwrap();
-        let expected_total = sync.aligned_frame_count(TOTAL as u64, TOTAL as u64);
+        let sync = FrameSync::from_frames(offset, (30, 1), drift_ppm).unwrap();
+        let schedule = PairingSchedule::new(&[(30, 1), (30, 1)], sync).unwrap();
+        let expected_total = schedule.aligned_frame_count(&[TOTAL as u64, TOTAL as u64]);
         let (seq_first_decoded, expected) = drain_sequential_oracle(&inputs, sync);
         assert_eq!(expected.len() as u64, expected_total);
         assert!(
@@ -2527,7 +2571,7 @@ fn stereo_sync_offset_fast_seeks_at_target_zero_and_matches_sequential() {
     }
 
     // Calling seek(start_frame) before first read must remain lazy (no wasted decode at frame 0).
-    let sync = FrameSync::with_offset(95);
+    let sync = FrameSync::from_frames(95, (30, 1), 0.0).unwrap();
     let (_, expected_95) = drain_sequential_oracle(&inputs, sync);
     let mut lazy = FileSource::open_host(&inputs, sync, true).unwrap();
     lazy.seek(10).unwrap();
@@ -2539,8 +2583,12 @@ fn stereo_sync_offset_fast_seeks_at_target_zero_and_matches_sequential() {
     assert_eq!(snapshot_yuv420p(&f10), expected_95[10]);
 
     // Offset >= clip length must hit clean EOF at target == 0 without error.
-    let mut eof_src =
-        FileSource::open_host(&inputs, FrameSync::with_offset(TOTAL as i64), true).unwrap();
+    let mut eof_src = FileSource::open_host(
+        &inputs,
+        FrameSync::from_frames(TOTAL as i64, (30, 1), 0.0).unwrap(),
+        true,
+    )
+    .unwrap();
     assert!(eof_src.next_frame().unwrap().is_none());
     assert!(eof_src.is_exhausted());
 }
@@ -2576,7 +2624,7 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
     // +125 jumps camera 1 directly into segment 1 (local frame 35);
     // -90 jumps camera 0 directly to segment 1 local frame 0.
     for offset in [125_i64, -90_i64] {
-        let sync = FrameSync::with_offset(offset);
+        let sync = FrameSync::from_frames(offset, (30, 1), 0.0).unwrap();
         let (seq_first_decoded, expected) = drain_sequential_oracle(&inputs, sync);
         assert_eq!(
             expected.len(),
@@ -2613,7 +2661,12 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
 
     // Leading camera (target_raw == 0) starts sequentially at segment 0 and must keep
     // observing frame counts and segment boundaries as it crosses into segment 1.
-    let mut obs = FileSource::open_host(&inputs, FrameSync::with_offset(35), true).unwrap();
+    let mut obs = FileSource::open_host(
+        &inputs,
+        FrameSync::from_frames(35, (30, 1), 0.0).unwrap(),
+        true,
+    )
+    .unwrap();
     let mut count = 0u64;
     while obs.next_frame().unwrap().is_some() {
         count += 1;
@@ -2684,7 +2737,11 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
             FileInput::single(left_mkv),
             FileInput::single(std::path::PathBuf::from(format!("http://{addr}/cam1.mkv"))),
         ],
-        FrameSync::with_offset(20),
+        PairingSchedule::new(
+            &[(30, 1), (30, 1)],
+            FrameSync::from_frames(20, (30, 1), 0.0).unwrap(),
+        )
+        .unwrap(),
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
@@ -2759,7 +2816,7 @@ fn stereo_sync_offset_target_zero_preserves_exact_sync_on_timestamp_gap_mkv() {
 
     let mut src = FileSource::open_host(
         &[FileInput::single(left_mkv), FileInput::single(right_mkv)],
-        FrameSync::with_offset(95),
+        FrameSync::from_frames(95, (30, 1), 0.0).unwrap(),
         true,
     )
     .unwrap();
@@ -3009,7 +3066,7 @@ fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
     ] {
         verify_sparse(
             &stereo,
-            FrameSync::new(offset, 0.0).unwrap(),
+            FrameSync::from_frames(offset, (30, 1), 0.0).unwrap(),
             start,
             stride,
             max_pct,
@@ -3153,7 +3210,7 @@ fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
     ] {
         verify_sparse(
             &chained_stereo,
-            FrameSync::new(offset, drift_ppm).unwrap(),
+            FrameSync::from_frames(offset, (30, 1), drift_ppm).unwrap(),
             start,
             stride,
             max_pct,

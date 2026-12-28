@@ -29,7 +29,7 @@ Minimum supported Rust version is **1.92** (enforced by `rust-toolchain.toml` an
 
 ## Key System Boundaries
 
-- **Calibration format** — Strict Schema v3 validation (`Calibration::validate` in `crates/reco-core/src/calibration.rs`) rejects unknown fields and oversized dimensions before opening media. Fixed `SphericalMap` (`Panini` / `Equirectangular` / `Cylinder`) exports render full-field output without virtual-camera coverage clamping or auto-panning.
+- **Calibration format** — Strict Schema v4 validation (`Calibration::validate` in `crates/reco-core/src/calibration.rs`) rejects unknown fields and oversized dimensions before opening media. Fixed `SphericalMap` (`Panini` / `Equirectangular` / `Cylinder`) exports render full-field output without virtual-camera coverage clamping or auto-panning.
 - **Rotation** — Both batch exports and interactive preview support all 90° camera-mount rotations (`0°`, `90°`, `180°`, `270°`) through unified `VideoSampling` shader orientation (`crates/reco-core/src/shaders/video_sampling.wgsl`).
 - **Memory safety** — Buffered lookahead computes retained-image budgets (`crates/reco-core/src/lookahead.rs`, `crates/reco-io/src/lookahead.rs`) against discrete VRAM, Apple Silicon unified memory + Metal working-set headroom, and host/Linux cgroup RAM limits (native paths fall back to allocation-time OOM handling when a VRAM query is unavailable; total process memory and driver overhead are outside the retained-image allowance).
 - **Color & encoding** — Nonlinear color passthrough and hardware-first encoding; see [Encoding & Color](./encoding.md).

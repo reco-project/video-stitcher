@@ -77,7 +77,7 @@ pub struct StitchArgs<'a> {
     pub color_preset: reco_core::render::color::ColorGradePreset,
     pub color_match: reco_core::render::color::ColorMatchMode,
     pub quality: &'a str,
-    pub sync_offset: Option<i64>,
+    pub sync_offset_us: Option<i64>,
     pub model_path: Option<&'a str>,
     pub detection_interval: u64,
     pub lookahead: f64,
@@ -137,9 +137,9 @@ fn validate_size_args(args: &StitchArgs<'_>) -> anyhow::Result<()> {
             "--output-projection perspective cannot be combined with --panorama-arc / --panorama-vertical-fov"
         );
     }
-    if args.input_layout.is_some() && args.sync_offset.is_some() {
+    if args.input_layout.is_some() && args.sync_offset_us.is_some() {
         anyhow::bail!(
-            "--input-layout cannot be combined with --sync-offset (packed frames are already synchronized)"
+            "--input-layout cannot be combined with --sync-offset-ms (packed frames are already synchronized)"
         );
     }
     let effective_chart_kind = match args.output_projection {
@@ -459,7 +459,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         metadata_comment: Some(metadata_comment),
         window: args.window,
         max_frames: args.max_frames,
-        sync_offset: args.sync_offset,
+        sync_offset_us: args.sync_offset_us,
         blend_width: args.blend,
         seam_offset: args.seam_offset,
         show_seam_line: args.show_seam_line,
@@ -1118,7 +1118,7 @@ mod tests {
             color_preset: reco_core::render::color::ColorGradePreset::None,
             color_match: reco_core::render::color::ColorMatchMode::Off,
             quality: "balanced",
-            sync_offset: None,
+            sync_offset_us: None,
             model_path: None,
             detection_interval: 1,
             lookahead: 0.0,
@@ -1591,7 +1591,7 @@ mod tests {
             panini_d,
             panorama_arc,
             panorama_vertical_fov,
-            sync_offset,
+            sync_offset_us,
             model,
             detection_interval,
             lookahead,
@@ -1660,7 +1660,7 @@ mod tests {
                 color_preset,
                 color_match,
                 quality: &quality,
-                sync_offset,
+                sync_offset_us,
                 model_path: model.as_deref(),
                 detection_interval,
                 lookahead,

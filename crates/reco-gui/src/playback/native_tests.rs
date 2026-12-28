@@ -145,15 +145,10 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     assert_pixels(actual, recorded_pixels(&mut reference, &expected, pose));
 
     // The candidate opens successfully, but its first aligned frame is absent.
-    let past_end = 2 * playback.total_frames().unwrap() as i64;
+    let past_end = FrameSync::with_offset_us(reco_core::calibration::MAX_SYNC_OFFSET_US).unwrap();
     assert!(
         playback
-            .open(
-                &[input.clone(), input],
-                Some(&gpu),
-                FrameSync::with_offset(past_end),
-                &cleanup,
-            )
+            .open(&[input.clone(), input], Some(&gpu), past_end, &cleanup)
             .is_err()
     );
     assert_eq!(

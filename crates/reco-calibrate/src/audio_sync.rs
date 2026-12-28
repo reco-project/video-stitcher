@@ -66,27 +66,32 @@ pub(crate) struct ClockSyncEstimate {
 }
 
 impl ClockSyncEstimate {
-    /// Round the temporal offset at aligned frame 0 to the nearest video frame.
+    /// Continuous temporal offset at overlap start (`aligned_frame = 0`), in seconds.
     ///
-    /// The probe model `offset(t_L) = offset_0 + d * t_L` is anchored at left
-    /// time `t_L = 0`:
-    /// - When `offset_0_secs >= 0`, aligned frame 0 is `(t_L = 0, t_R = offset_0)`,
-    ///   so camera 1 skips `round(offset_0_secs * fps)` leading frames.
-    /// - When `offset_0_secs < 0`, aligned frame 0 is `(t_L = -offset_0 / (1 + d), t_R = 0)`,
-    ///   so camera 0 skips `round((-offset_0_secs / (1 + d)) * fps)` leading frames.
-    ///
-    /// Paired with [`reco_core::calibration::FrameSync`], drift slip tracks the
-    /// quantized `sync_offset` slope within ±0.5 frames for all `n >= 0`, keeping
-    /// total error against the continuous audio model bounded by `<= 0.5 + |initial_phase|`
-    /// (`<= 1.0` frame) with zero cumulative drift.
+    /// The probe model `offset(t_L) = offset_0 + d * t_L` is anchored at left time `t_L = 0`:
+    /// - When `offset_0_secs >= 0`, overlap starts at `(t_L = 0, t_R = offset_0)`,
+    ///   so camera 1 skips `offset_0_secs` of leading media.
+    /// - When `offset_0_secs < 0`, overlap starts at `(t_L = -offset_0 / (1 + d), t_R = 0)`,
+    ///   so camera 0 skips `-offset_0_secs / (1 + d)` of leading media.
     #[cfg(any(feature = "io", test))]
-    pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
-        let aligned_offset_secs = if self.offset_0_secs < 0.0 {
+    pub(crate) fn aligned_offset_secs(&self) -> f64 {
+        if self.offset_0_secs < 0.0 {
             self.offset_0_secs / (1.0 + self.drift_ppm * 1e-6)
         } else {
             self.offset_0_secs
-        };
-        (aligned_offset_secs * fps).round() as i64
+        }
+    }
+
+    /// Continuous temporal offset at overlap start, rounded to integer microseconds.
+    #[cfg(any(feature = "io", test))]
+    pub(crate) fn aligned_offset_us(&self) -> i64 {
+        (self.aligned_offset_secs() * 1_000_000.0).round() as i64
+    }
+
+    /// Round the temporal offset at overlap start to the nearest video frame at `fps`.
+    #[cfg(any(feature = "io", test))]
+    pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
+        (self.aligned_offset_secs() * fps).round() as i64
     }
 }
 
@@ -2056,25 +2061,28 @@ mod tests {
                 drift_ppm,
                 confidence: 40.0,
             };
-            let offset = est.offset_frames_rounded(fps);
-            let sync = reco_core::calibration::FrameSync::new(offset, est.drift_ppm).unwrap();
+            let offset_us = est.aligned_offset_us();
+            let sync = reco_core::calibration::FrameSync::new(offset_us, est.drift_ppm).unwrap();
+            let schedule =
+                reco_core::calibration::PairingSchedule::new(&[(30, 1), (30, 1)], sync).unwrap();
             let d = drift_ppm * 1e-6;
-            let l0 = sync.camera_frame(2, 0, 0).unwrap();
-            let r0 = sync.camera_frame(2, 1, 0).unwrap();
+            let l0 = schedule.camera_frame(0, 0).unwrap();
+            let r0 = schedule.camera_frame(1, 0).unwrap();
             let true_r0 = ((1.0 + d) * (l0 as f64 / fps) + offset_0_secs) * fps;
             let initial_phase_err = (r0 as f64 - true_r0).abs();
-            assert!(initial_phase_err <= 0.5 + 1e-6);
+            assert!(initial_phase_err <= 0.5 + 1e-3);
             for n in [0_u64, 300, 13_000, 15_000, 45_000, 81_000] {
-                let l = sync.camera_frame(2, 0, n).unwrap();
-                let r = sync.camera_frame(2, 1, n).unwrap();
-                let ideal_from_offset = sync.right_start() as f64 + (n as f64) * (1.0 + d);
+                let l = schedule.camera_frame(0, n).unwrap();
+                let r = schedule.camera_frame(1, n).unwrap();
+                let ideal_from_offset =
+                    sync.camera_time_secs(2, 1, 0.0) * fps + (n as f64) * (1.0 + d);
                 assert!(
                     (r as f64 - ideal_from_offset).abs() <= 0.5 + 1e-6,
                     "offset_0={offset_0_secs}, drift={drift_ppm}, n={n}: r={r} vs quantized ideal={ideal_from_offset}"
                 );
                 let true_r = ((1.0 + d) * (l as f64 / fps) + offset_0_secs) * fps;
                 assert!(
-                    (r as f64 - true_r).abs() <= 0.5 + initial_phase_err + 1e-6,
+                    (r as f64 - true_r).abs() <= 0.5 + initial_phase_err + 1e-3,
                     "offset_0={offset_0_secs}, drift={drift_ppm}, n={n}: r={r} vs true_r={true_r}"
                 );
             }

@@ -13,15 +13,10 @@ use thiserror::Error;
 use crate::FileInput;
 
 use super::decoder::{
-    DecodeError, VideoDecoder, avio_error, context_first_packet_is_irap, exact_frame_count,
-    is_input_seekable, is_non_seekable_seek_error, packet_nal_format, packet_starts_with_irap,
-    stream_frame_rate, stream_rotation,
+    DecodeError, VideoDecoder, avio_error, compare_rates, context_first_packet_is_irap,
+    exact_frame_count, is_input_seekable, is_non_seekable_seek_error, packet_nal_format,
+    packet_starts_with_irap, rates_within_1ppm, stream_frame_rate, stream_rotation,
 };
-
-/// Maximum allowed relative frame-rate difference between chained segments of the same
-/// camera (1 ppm: permits equivalent rational representations while rejecting drifting
-/// rates such as 30.000 vs 30.002 fps or 30 vs 29.97 fps).
-const MAX_SEGMENT_FPS_REL_DIFF: f64 = 1e-6;
 
 /// Audio lead/tail allowance across interior chapter joins so chapters whose audio leads
 /// video slightly (e.g. `[-0.1, 3.9)`) or trails video slightly (e.g. `[0, 4.1)`) stitch
@@ -96,6 +91,8 @@ pub struct VideoProbe {
     pub height: u32,
     /// Frames per second.
     pub fps: f64,
+    /// Exact rational frame rate `(num, den)` from container/stream metadata.
+    pub fps_rational: (u32, u32),
     /// Estimated total frame count across all segments.
     pub total_frames: u64,
     /// Ordered per-segment metadata (always non-empty for probes from [`probe_video`]).
@@ -700,6 +697,7 @@ struct ProbedSegmentMeta {
     coded_size: (u32, u32),
     rotation: i32,
     fps: f64,
+    fps_rational: (u32, u32),
     frames: Option<u64>,
     duration_secs: Option<f64>,
 }
@@ -748,11 +746,14 @@ fn probe_single_segment(
     }
     let rate = ictx
         .stream(video_index)
-        .and_then(|stream| stream_frame_rate(&ictx, &stream, vdec.frame_rate()));
-    let fps = rate
-        .map(|r| r.0 as f64 / r.1 as f64)
-        .filter(|f| f.is_finite() && *f > 0.0)
+        .and_then(|stream| stream_frame_rate(&ictx, &stream, vdec.frame_rate()))
+        .filter(|r| r.0 > 0 && r.1 > 0)
         .ok_or(CalibrationIoError::UnknownFrameRate)?;
+    let fps_rational = (rate.0 as u32, rate.1 as u32);
+    let fps = f64::from(fps_rational.0) / f64::from(fps_rational.1);
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(CalibrationIoError::UnknownFrameRate);
+    }
 
     // On non-seekable streams (e.g. streamed fragmented MP4), `moov` may expose only the
     // first fragment's index; never treat a non-seekable index as a verified full extent.
@@ -888,6 +889,7 @@ fn probe_single_segment(
         coded_size: (coded_w, coded_h),
         rotation,
         fps,
+        fps_rational,
         frames,
         duration_secs,
     })
@@ -899,50 +901,74 @@ fn probe_single_segment(
 /// For chained recordings, validates that all segments share coded dimensions, rotation,
 /// matching frame rates, constant-frame-rate timing, and verified positive extents.
 pub fn probe_video(input: &FileInput) -> Result<VideoProbe, CalibrationIoError> {
+    #[derive(Clone, Copy)]
+    struct ProbeBaseline {
+        coded_size: (u32, u32),
+        rotation: i32,
+        fps: f64,
+        fps_rational: (u32, u32),
+        min_rate: (u32, u32),
+        max_rate: (u32, u32),
+    }
+
     let is_chained = input.is_chained();
-    let mut baseline: Option<((u32, u32), i32, f64)> = None;
+    let mut baseline: Option<ProbeBaseline> = None;
     let mut segments = Vec::with_capacity(input.len());
     let mut total_frames = 0u64;
     let mut total_secs = 0.0_f64;
 
     for (idx, path) in input.segments().iter().enumerate() {
         let meta = probe_single_segment(path, is_chained)?;
-        let (base_size, base_rot, base_fps) = match baseline {
+        let base = match baseline {
             None => {
-                let b = (meta.coded_size, meta.rotation, meta.fps);
+                let b = ProbeBaseline {
+                    coded_size: meta.coded_size,
+                    rotation: meta.rotation,
+                    fps: meta.fps,
+                    fps_rational: meta.fps_rational,
+                    min_rate: meta.fps_rational,
+                    max_rate: meta.fps_rational,
+                };
                 baseline = Some(b);
                 b
             }
-            Some(b @ (expected_size, expected_rot, expected_fps)) => {
-                if meta.coded_size != expected_size {
+            Some(mut b) => {
+                if meta.coded_size != b.coded_size {
                     return Err(CalibrationIoError::IncompatibleSegment {
                         path: path.display().to_string(),
                         reason: format!(
                             "resolution {}x{} differs from first segment {}x{}",
-                            meta.coded_size.0, meta.coded_size.1, expected_size.0, expected_size.1
+                            meta.coded_size.0, meta.coded_size.1, b.coded_size.0, b.coded_size.1
                         ),
                     });
                 }
-                if meta.rotation != expected_rot {
+                if meta.rotation != b.rotation {
                     return Err(CalibrationIoError::IncompatibleSegment {
                         path: path.display().to_string(),
                         reason: format!(
                             "rotation {} deg differs from first segment {} deg",
-                            meta.rotation, expected_rot
+                            meta.rotation, b.rotation
                         ),
                     });
                 }
-                if (meta.fps - expected_fps).abs()
-                    > expected_fps.max(meta.fps) * MAX_SEGMENT_FPS_REL_DIFF
-                {
+                if compare_rates(meta.fps_rational, b.min_rate).is_lt() {
+                    b.min_rate = meta.fps_rational;
+                }
+                if compare_rates(meta.fps_rational, b.max_rate).is_gt() {
+                    b.max_rate = meta.fps_rational;
+                }
+                if !rates_within_1ppm(b.min_rate, b.max_rate) {
                     return Err(CalibrationIoError::IncompatibleSegment {
                         path: path.display().to_string(),
                         reason: format!(
-                            "frame rate {:.4} fps differs from first segment {:.4} fps",
-                            meta.fps, expected_fps
+                            "frame rate {:.4} fps differs from chain range {:.4}..{:.4} fps",
+                            meta.fps,
+                            f64::from(b.min_rate.0) / f64::from(b.min_rate.1),
+                            f64::from(b.max_rate.0) / f64::from(b.max_rate.1),
                         ),
                     });
                 }
+                baseline = Some(b);
                 b
             }
         };
@@ -951,8 +977,8 @@ pub fn probe_video(input: &FileInput) -> Result<VideoProbe, CalibrationIoError> 
             (Some(n), Some(d)) => (n, d),
             (Some(n), None) => (n, n as f64 / meta.fps),
             (None, _) if !is_chained && idx == 0 => {
-                let fallback_frames = (base_fps * 60.0).round().max(1.0) as u64;
-                (fallback_frames, fallback_frames as f64 / base_fps)
+                let fallback_frames = (base.fps * 60.0).round().max(1.0) as u64;
+                (fallback_frames, fallback_frames as f64 / base.fps)
             }
             (None, _) => {
                 return Err(CalibrationIoError::IncompatibleSegment {
@@ -977,23 +1003,22 @@ pub fn probe_video(input: &FileInput) -> Result<VideoProbe, CalibrationIoError> 
         });
         total_frames = next_total;
         total_secs += seg_dur;
-        let _ = (base_size, base_rot);
     }
 
-    let ((coded_w, coded_h), rotation, fps) =
-        baseline.ok_or_else(|| CalibrationIoError::IncompatibleSegment {
-            path: String::new(),
-            reason: "input contains no segments".into(),
-        })?;
-    let (width, height) = if matches!(rotation, 90 | 270) {
-        (coded_h, coded_w)
+    let base = baseline.ok_or_else(|| CalibrationIoError::IncompatibleSegment {
+        path: String::new(),
+        reason: "input contains no segments".into(),
+    })?;
+    let (width, height) = if matches!(base.rotation, 90 | 270) {
+        (base.coded_size.1, base.coded_size.0)
     } else {
-        (coded_w, coded_h)
+        base.coded_size
     };
     Ok(VideoProbe {
         width,
         height,
-        fps,
+        fps: base.fps,
+        fps_rational: base.fps_rational,
         total_frames,
         segments,
     })

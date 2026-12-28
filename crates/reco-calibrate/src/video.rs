@@ -134,8 +134,8 @@ pub struct CalibrateVideosOptions {
     pub left_params: Option<Lens>,
     /// Supplied right camera optics; `None` estimates them from image overlap.
     pub right_params: Option<Lens>,
-    /// Manual sync offset in frames. Auto-detects via audio (or native gyro fallback) if `None`.
-    pub sync_offset: Option<i64>,
+    /// Manual sync offset in microseconds. Auto-detects via audio (or native gyro fallback) if `None`.
+    pub sync_offset_us: Option<i64>,
     /// Optional field-corner constraints for automatic rig leveling and blind optical refinement.
     pub field_corners: Option<VideoFieldCorners>,
     /// Optional manual framing overrides applied after field-corner / IMU leveling.
@@ -714,6 +714,10 @@ pub fn calibrate_videos(
     let config = options.config.unwrap_or_default();
     config.validate()?;
     options.framing_override.validate()?;
+    if let Some(offset_us) = options.sync_offset_us {
+        reco_core::calibration::FrameSync::with_offset_us(offset_us)
+            .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
+    }
 
     check_interrupted(interrupted)?;
     CalibrationProgress::emit(
@@ -751,20 +755,23 @@ pub fn calibrate_videos(
     pipeline.set_field_corners(resolved_field_corners);
     pipeline.set_framing_override(options.framing_override);
 
-    // Always extract IMU gravity (accel/quaternions) regardless of whether sync_offset
+    // Always extract IMU gravity (accel/quaternions) regardless of whether sync_offset_us
     // is manually supplied or audio sync succeeds.
     check_interrupted(interrupted)?;
     pipeline.extract_imu(interrupted, on_progress);
     check_interrupted(interrupted)?;
 
-    if let Some(offset) = options.sync_offset {
+    if let Some(offset_us) = options.sync_offset_us {
         CalibrationProgress::emit(
             on_progress,
             CalibrationStep::AudioSync,
-            format!("Using manual sync offset ({offset} frames)"),
+            format!(
+                "Using manual sync offset ({:+.3} ms)",
+                offset_us as f64 / 1000.0
+            ),
         );
         check_interrupted(interrupted)?;
-        pipeline.set_sync_offset(offset);
+        pipeline.set_sync_offset_us(offset_us);
     } else {
         match sync_from_audio(
             &mut pipeline,
@@ -777,14 +784,16 @@ pub fn calibrate_videos(
             Err(CalibrateVideosError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
             Err(audio_err) => {
                 check_interrupted(interrupted)?;
-                if let Some(frames) = pipeline.apply_gyro_sync_fallback(interrupted, on_progress) {
+                if let Some(offset_us) = pipeline.apply_gyro_sync_fallback(interrupted, on_progress)
+                {
+                    let offset_ms = offset_us as f64 / 1000.0;
                     log::info!(
-                        "Audio sync unavailable; fell back to native IMU gyro sync ({frames} frames)"
+                        "Audio sync unavailable; fell back to native IMU gyro sync ({offset_ms:+.3} ms)"
                     );
                     CalibrationProgress::emit(
                         on_progress,
                         CalibrationStep::AudioSync,
-                        format!("Synchronized via IMU gyro fallback ({frames} frames)"),
+                        format!("Synchronized via IMU gyro fallback ({offset_ms:+.3} ms)"),
                     );
                 } else {
                     check_interrupted(interrupted)?;
@@ -805,12 +814,13 @@ pub fn calibrate_videos(
         format!("Extracting {} frame pairs", left_indices.len()),
     );
     check_interrupted(interrupted)?;
+    let offset_us = pipeline
+        .sync_offset_us()
+        .ok_or(CalibrateVideosError::TimingRequired)?;
     log::info!(
-        "extracting {} frames (fps: {fps:.1}, sync_offset: {}, sync_drift_ppm: {:+.2})",
+        "extracting {} frames (fps: {fps:.1}, sync_offset_us: {offset_us} ({:+.3} ms), sync_drift_ppm: {:+.2})",
         left_indices.len(),
-        pipeline
-            .sync_offset()
-            .ok_or(CalibrateVideosError::TimingRequired)?,
+        offset_us as f64 / 1000.0,
         pipeline.sync_drift_ppm(),
     );
 
@@ -1866,6 +1876,7 @@ mod tests {
             width: 64,
             height: 64,
             fps: 60.0,
+            fps_rational: (60, 1),
             total_frames: 240 * 60,
             segments: vec![calibration_io::SegmentProbe {
                 path: path.into(),
@@ -1891,7 +1902,11 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(pipeline.sync_offset(), Some(0));
+        assert!(
+            pipeline.sync_offset_us().unwrap().abs() < 2_500,
+            "got {:?} us",
+            pipeline.sync_offset_us()
+        );
         let ppm = pipeline.sync_drift_ppm();
         assert!((ppm - 40.0).abs() < 1.0, "got {ppm} ppm");
     }
@@ -2019,10 +2034,10 @@ mod tests {
                     .all(|(s, d)| *s == CalibrationStep::AudioSync && !d.is_empty()),
             "expected AudioSync heartbeats, got {sync_events:?}"
         );
-        assert_eq!(
-            pipeline.sync_offset(),
-            Some(15),
-            "expected exact +15 frames at 30 fps for 500 ms nonzero audio-track start PTS"
+        let offset_us = pipeline.sync_offset_us().unwrap();
+        assert!(
+            (offset_us - 500_000).abs() < 10_000,
+            "expected ~+500_000 us for 500 ms nonzero audio-track start PTS, got {offset_us}"
         );
     }
 
@@ -2130,10 +2145,10 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(
-            pipeline.sync_offset(),
-            Some(0),
-            "512 ms internal audio gap must not produce a nonzero sync offset"
+        let offset_us = pipeline.sync_offset_us().unwrap();
+        assert!(
+            offset_us.abs() < 10_000,
+            "512 ms internal audio gap must not produce a large sync offset, got {offset_us} us"
         );
     }
 
@@ -2252,7 +2267,7 @@ mod tests {
                 }),
                 left_params: Some(lens.clone()),
                 right_params: Some(lens.clone()),
-                sync_offset: Some(0),
+                sync_offset_us: Some(0),
                 ..Default::default()
             },
             &mut |p| events.push((p.step, p.detail.clone())),
@@ -2310,7 +2325,7 @@ mod tests {
                 }),
                 left_params: Some(lens.clone()),
                 right_params: Some(lens.clone()),
-                sync_offset: Some(0),
+                sync_offset_us: Some(0),
                 ..Default::default()
             },
             &mut |p| {
@@ -2351,7 +2366,7 @@ mod tests {
                 }),
                 left_params: Some(lens.clone()),
                 right_params: Some(lens),
-                sync_offset: Some(0),
+                sync_offset_us: Some(0),
                 ..Default::default()
             },
             &mut |p| {
@@ -2461,7 +2476,7 @@ mod tests {
                 }),
                 left_params: Some(lens.clone()),
                 right_params: Some(lens),
-                sync_offset: Some(0),
+                sync_offset_us: Some(0),
                 ..Default::default()
             },
             &mut |p| steps.push(p.step),
@@ -2646,10 +2661,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            pipeline.sync_offset(),
-            Some(15),
-            "expected +15 frames (+0.500s at 30fps) across asymmetric chapters"
+        let offset_us = pipeline.sync_offset_us().unwrap();
+        assert!(
+            (offset_us - 500_000).abs() < 10_000,
+            "expected ~+500_000 us (+0.500s) across asymmetric chapters, got {offset_us}"
         );
         // The 60s initial GCC-PHAT window smears +/-0.5*drift*60s = +/-1.2 ms (~+/-16 ppm over ~75s).
         assert!(

@@ -261,8 +261,17 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         cache: reco_interop::metal::MetalTextureCache::new(&gpu).unwrap(),
                     }));
 
-                    let mut source =
-                        FileSource::open(&selected, &gpu, FrameSync::with_offset(offset)).unwrap();
+                    let rate = crate::ffmpeg::decoder::probe_recording(selected[0].first())
+                        .unwrap()
+                        .rate
+                        .map(|r| (r.0 as u32, r.1 as u32))
+                        .unwrap_or((30, 1));
+                    let mut source = FileSource::open(
+                        &selected,
+                        &gpu,
+                        FrameSync::from_frames(offset, rate, 0.0).unwrap(),
+                    )
+                    .unwrap();
                     assert!(source.is_gpu_resident());
                     let start = 3;
                     source.seek(start + 1).unwrap();

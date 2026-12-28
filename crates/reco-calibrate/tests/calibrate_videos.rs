@@ -16,7 +16,7 @@ fn calibrate_videos_confirms_real_decoded_overlap() {
     let footage = std::env::var_os("RECO_TEST_FOOTAGE").expect("set RECO_TEST_FOOTAGE");
     #[derive(serde::Deserialize)]
     struct Expected {
-        sync_offset: i64,
+        sync_offset_us: i64,
         skip_start_secs: f64,
         skip_end_secs: f64,
     }
@@ -42,7 +42,7 @@ fn calibrate_videos_confirms_real_decoded_overlap() {
             CalibrateVideosOptions {
                 left_params: (!estimate_optics).then(|| reference.lenses[0].clone()),
                 right_params: (!estimate_optics).then(|| reference.lenses[1].clone()),
-                sync_offset: Some(expected.sync_offset),
+                sync_offset_us: Some(expected.sync_offset_us),
                 config: Some(reco_calibrate::CalibrationConfig {
                     num_frames: 4,
                     skip_start_secs: expected.skip_start_secs,
@@ -56,7 +56,7 @@ fn calibrate_videos_confirms_real_decoded_overlap() {
         .expect("calibrate_videos failed");
 
         result.calibration.validate().unwrap();
-        assert_eq!(result.calibration.sync_offset, expected.sync_offset);
+        assert_eq!(result.calibration.sync_offset_us, expected.sync_offset_us);
         if estimate_optics {
             assert!(matches!(
                 result.assessment,
@@ -124,7 +124,7 @@ fn unresolved_timing_stops_before_optics_and_explicit_zero_resumes() {
         &input,
         &input,
         CalibrateVideosOptions {
-            sync_offset: Some(0),
+            sync_offset_us: Some(0),
             ..Default::default()
         },
         &mut |p| {

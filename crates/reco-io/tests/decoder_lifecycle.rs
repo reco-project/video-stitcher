@@ -174,7 +174,7 @@ fn recording_inspection_rotations_dimensions_rates_and_missing_files() {
     assert!(
         diff_fps
             .iter()
-            .all(|r| r.warnings[0].contains("without resampling"))
+            .all(|r| r.warnings[0].contains("frame rates differ"))
     );
     let missing =
         reco_io::inspect_recordings(&[chained(vec![dir.path().join("missing.mp4"), first])]);
@@ -263,15 +263,35 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
     // Chained & aligned counts without limiting raw decode.
     let single = FileInput::single(normal.clone());
     let chain = chained(vec![normal.clone(), normal.clone()]);
-    for (inputs, offset, expected) in [
-        (vec![single.clone()], 7i64, FRAMES),
-        (vec![chain.clone()], 0, 2 * FRAMES),
-        (vec![single.clone(), chain.clone()], 7, FRAMES),
-        (vec![single.clone(), chain.clone()], -7, FRAMES - 7),
-        (vec![chain.clone(), single.clone()], 7, FRAMES - 7),
-        (vec![single.clone(), single.clone()], i64::MIN, 0),
+    for (inputs, sync, expected) in [
+        (
+            vec![single.clone()],
+            FrameSync::from_frames(7, (30, 1), 0.0).unwrap(),
+            FRAMES,
+        ),
+        (vec![chain.clone()], FrameSync::ZERO, 2 * FRAMES),
+        (
+            vec![single.clone(), chain.clone()],
+            FrameSync::from_frames(7, (30, 1), 0.0).unwrap(),
+            FRAMES,
+        ),
+        (
+            vec![single.clone(), chain.clone()],
+            FrameSync::from_frames(-7, (30, 1), 0.0).unwrap(),
+            FRAMES - 7,
+        ),
+        (
+            vec![chain.clone(), single.clone()],
+            FrameSync::from_frames(7, (30, 1), 0.0).unwrap(),
+            FRAMES - 7,
+        ),
+        (
+            vec![single.clone(), single.clone()],
+            FrameSync::with_offset_us(-reco_core::calibration::MAX_SYNC_OFFSET_US).unwrap(),
+            0,
+        ),
     ] {
-        let mut src = FileSource::open_host(&inputs, FrameSync::with_offset(offset), true).unwrap();
+        let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
         assert_eq!(src.total_frames(), Some(expected as u64));
         let mut n = 0;
         while src.next_frame().unwrap().is_some() {
@@ -1001,7 +1021,7 @@ fn file_source_eof_seek_generations_precision_discontinuities_and_heterogeneous_
     for (count, offset) in [(1, 0i64), (2, -3), (2, 3), (3, 0)] {
         let mut src = FileSource::open_host(
             &vec![single.clone(); count],
-            FrameSync::with_offset(offset),
+            FrameSync::from_frames(offset, (30, 1), 0.0).unwrap(),
             true,
         )
         .unwrap();
@@ -1117,8 +1137,12 @@ fn file_source_eof_seek_generations_precision_discontinuities_and_heterogeneous_
         }
     };
     let chain = chained(vec![seg0, seg1, seg2]);
-    let mut src =
-        FileSource::open_host(&[chain.clone(), chain], FrameSync::with_offset(3), true).unwrap();
+    let mut src = FileSource::open_host(
+        &[chain.clone(), chain],
+        FrameSync::from_frames(3, (30, 1), 0.0).unwrap(),
+        true,
+    )
+    .unwrap();
     let aligned = total - 3;
     let mut drained = 0;
     while let Some(f) = src.next_frame().unwrap() {
@@ -1185,7 +1209,7 @@ fn cuda_decode_lookahead_chained_and_seek_smoke() {
     let mut src = FileSource::open(
         &[chain.clone(), chain.clone()],
         &gpu,
-        FrameSync::with_offset(2),
+        FrameSync::from_frames(2, (30, 1), 0.0).unwrap(),
     )
     .unwrap();
     assert!(src.is_gpu_resident());

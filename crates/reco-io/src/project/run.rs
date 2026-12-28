@@ -360,9 +360,9 @@ pub fn run_project_job(
             "project execution uses per-period clip windows instead of a global time window".into(),
         ));
     }
-    if options.stitch_config.sync_offset.is_some() && periods.len() > 1 {
+    if options.stitch_config.sync_offset_us.is_some() && periods.len() > 1 {
         return Err(ProjectRunError::InvalidConfig(
-            "a global sync_offset override cannot be applied across multiple periods; set per-period sync in the project manifest".into(),
+            "a global sync_offset_us override cannot be applied across multiple periods; set per-period sync in the project manifest".into(),
         ));
     }
 
@@ -665,10 +665,10 @@ pub fn run_project_job(
         if let Some(sc) = stage_container {
             cfg.container = Some(sc);
         }
-        // Only clear global `sync_offset` when multiple distinct periods are selected;
+        // Only clear global `sync_offset_us` when multiple distinct periods are selected;
         // a single period with multiple clips preserves its explicit sync override.
         if periods.len() > 1 {
-            cfg.sync_offset = None;
+            cfg.sync_offset_us = None;
         }
 
         #[derive(Clone, Copy)]

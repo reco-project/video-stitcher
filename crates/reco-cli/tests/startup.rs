@@ -899,7 +899,14 @@ fn preview_startup_reports_open_and_first_frame_failures() {
             .arg(right)
             .arg("-c")
             .arg(&calibration)
-            .args(["--width", "96", "--height", "64", "--sync-offset", "100000"])
+            .args([
+                "--width",
+                "96",
+                "--height",
+                "64",
+                "--sync-offset-ms",
+                "3600000",
+            ])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");

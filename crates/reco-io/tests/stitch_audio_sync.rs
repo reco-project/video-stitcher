@@ -44,9 +44,9 @@ fn fixture_with_rate(path: &Path, size: &str, fps_arg: &str, secs: u32, audio_ex
     );
 }
 
-fn cal_with_offset(offset: i64) -> Calibration {
+fn cal_with_offset(offset_us: i64) -> Calibration {
     let mut cal = stereo_calibration(64, 64);
-    cal.sync_offset = offset;
+    cal.sync_offset_us = offset_us;
     cal
 }
 
@@ -133,14 +133,17 @@ fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
         let out = dir
             .path()
             .join(format!("out-{offset}-{camera}-{start}-{explicit}.mp4"));
+        let offset_us = FrameSync::from_frames(offset, (30, 1), 0.0)
+            .unwrap()
+            .offset_us();
         run_stitch_job(
             SourceSpec::stereo_files(input.clone(), input.clone()).into(),
-            cal_with_offset(if explicit { -offset } else { offset }).into(),
+            cal_with_offset(if explicit { -offset_us } else { offset_us }).into(),
             &out,
             StitchConfig {
                 window: ProcessingWindow::from_start(start).unwrap(),
                 max_frames: Some(15),
-                sync_offset: explicit.then_some(offset),
+                sync_offset_us: explicit.then_some(offset_us),
                 ..base_config(AudioMode::CopyFrom(camera))
             },
             unconstrained_hooks(),
@@ -265,7 +268,7 @@ fn stacked_source_ignores_saved_calibration_sync_offset_for_audio() {
         "0.5*sin(2*PI*(400+200*floor(t))*t)",
     );
     let out = dir.path().join("stitched_packed.mp4");
-    let mut cal = cal_with_offset(-10);
+    let mut cal = cal_with_offset(-1_000_000);
     cal.sync_drift_ppm = -10_000.0;
     let res = run_stitch_job(
         SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap().into(),
@@ -411,7 +414,7 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
             .with_frame_sync(FrameSync::new(0, DRIFT_PPM).unwrap())
             .unwrap()
             .into(),
-        hard_cal(-30, 0.0).into(),
+        hard_cal(-1_000_000, 0.0).into(),
         &ov,
         StitchConfig {
             quality: Quality::Value(95),
@@ -702,11 +705,11 @@ fn positive_audio_delay_with_start_time_and_sync_offset_stays_monotonic_on_fmp4_
     )
     .unwrap();
 
-    // 2. 25 fps fMP4 with 1-frame camera sync offset (-1 on cam 0) and --audio-delay-ms 250.
+    // 2. 25 fps fMP4 with 1-frame camera sync offset (-40 ms on cam 0) and --audio-delay-ms 250.
     let fmp4_sync = dir.path().join("fmp4_sync_1frame.mp4");
     run_stitch_job(
         SourceSpec::stereo_files(input_25.clone(), input_25).into(),
-        cal_with_offset(-1).into(),
+        cal_with_offset(-40_000).into(),
         &fmp4_sync,
         StitchConfig {
             container: Some(Container::Mp4Fragmented),
@@ -1257,7 +1260,7 @@ fn audio_cleanup_windowed_clip_and_combined_project_flush_cleanly_without_raw_le
     let cal_path = dir.path().join("cal.json");
     cal_with_offset(0).to_file(&cal_path).unwrap();
     let project = Project {
-        schema_version: 1,
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
         title: Some("cleanup-combined".into()),
         calibration: Some("cal.json".into()),
         periods: vec![Period {
@@ -1269,7 +1272,7 @@ fn audio_cleanup_windowed_clip_and_combined_project_flush_cleanly_without_raw_le
             },
             calibration: None,
             sync: Some(PeriodSync {
-                offset: 0,
+                offset_us: 0,
                 drift_ppm: 0.0,
             }),
             audio: Some(PeriodAudio::Camera { index: 0 }),
@@ -2108,7 +2111,7 @@ fn external_audio_stream_copy_cleanup_and_collision_guard() {
     let copy_out = dir.path().join("external_copy.mp4");
     run_stitch_job(
         SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
-        cal_with_offset(10).into(),
+        cal_with_offset(333_333).into(),
         &copy_out,
         base_config(AudioMode::External(ext_audio.clone())),
         unconstrained_hooks(),
@@ -2878,13 +2881,13 @@ fn commentary_ignores_camera_sync_offset_and_honors_output_window() {
             .collect()
     };
 
-    // With `--sync-offset 30` (1.0 s) and output window `[0.5 s, 2.0 s)`:
+    // With `--sync-offset-ms 1000` (1.0 s) and output window `[0.5 s, 2.0 s)`:
     // the commentary cue at `1.0..1.5 s` MUST land at `0.5..1.0 s` in the output regardless
     // of whether primary audio copies camera 0 or camera 1!
     for (cam_idx, name) in [(0usize, "copy_cam0.mp4"), (1usize, "copy_cam1.mp4")] {
         let out_path = dir.path().join(name);
         let mut cfg = base_config(AudioMode::CopyFrom(cam_idx));
-        cfg.sync_offset = Some(30);
+        cfg.sync_offset_us = Some(1_000_000);
         cfg.window = ProcessingWindow::from_bounds(Some(0.5), Some(2.0)).unwrap();
         cfg.commentary = Some(CommentaryConfig::new(&comm_wav));
         run_stitch_job(
@@ -2904,7 +2907,7 @@ fn commentary_ignores_camera_sync_offset_and_honors_output_window() {
         let post = tone_amplitude_at_hz(&pcm[50_400..67_200], 48_000.0, 800.0); // 1.05..1.40 s
         assert!(
             cue > 0.15 && pre < 0.02 && post < 0.02,
-            "CopyFrom({cam_idx}) with sync_offset=30 shifted commentary cue: pre={pre:.4}, cue={cue:.4}, post={post:.4}"
+            "CopyFrom({cam_idx}) with sync_offset_us=1_000_000 shifted commentary cue: pre={pre:.4}, cue={cue:.4}, post={post:.4}"
         );
     }
 }

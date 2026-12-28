@@ -410,7 +410,7 @@ fn accepted_calibration_edits_and_resets_remain_unsaved_until_persisted() {
     let edits: [fn(&mut Calibration); 4] = [
         |cal| cal.framing.roll = 0.1,
         |cal| cal.lenses[0].fx *= 1.1,
-        |cal| cal.sync_offset = 1,
+        |cal| cal.sync_offset_us = 33_333,
         |cal| cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.1,
     ];
     for edit in edits {
@@ -429,6 +429,31 @@ fn accepted_calibration_edits_and_resets_remain_unsaved_until_persisted() {
             app.get_cal_dirty(),
             "resetting values must not pretend to save them"
         );
+    }
+
+    // Decimal millisecond sync offset string round-trips losslessly without Slint f32 truncation.
+    let mut state = AppState::new(Default::default());
+    state.calibration = Some(calibration());
+    for (raw, expected_us, expected_fmt) in [
+        ("0", 0_i64, "0"),
+        ("-16.667", -16_667, "-16.667"),
+        ("123456.789", 123_456_789, "123456.789"),
+        ("-500.5", -500_500, "-500.5"),
+        ("3600000", 3_600_000_000, "3600000"),
+    ] {
+        assert!(state.set_sync_offset_ms(&app, raw), "raw={raw}");
+        assert_eq!(
+            state.calibration.as_ref().unwrap().sync_offset_us,
+            expected_us
+        );
+        assert_eq!(app.get_sync_offset_ms().as_str(), expected_fmt);
+        assert_eq!(
+            parse_sync_offset_ms(&format_sync_offset_ms(expected_us)),
+            Ok(expected_us)
+        );
+    }
+    for bad in ["", "abc", "NaN", "3600001", "-3600001"] {
+        assert!(!state.set_sync_offset_ms(&app, bad), "bad={bad}");
     }
 }
 

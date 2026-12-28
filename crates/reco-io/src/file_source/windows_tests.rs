@@ -50,12 +50,17 @@ fn d3d11_shared_device_drain_close_and_mixed_extents() {
     });
 
     // Stereo drain across sync offsets & clean drop while surfaces are queued.
+    let rate = crate::ffmpeg::decoder::probe_recording(first.first())
+        .unwrap()
+        .rate
+        .map(|r| (r.0 as u32, r.1 as u32))
+        .unwrap_or((30, 1));
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     for offset in [-3_i64, 0, 3] {
         let mut src = FileSource::open(
             &[first.clone(), first.clone()],
             &gpu,
-            FrameSync::with_offset(offset),
+            FrameSync::from_frames(offset, rate, 0.0).unwrap(),
         )
         .unwrap();
         assert!(src.is_gpu_resident());

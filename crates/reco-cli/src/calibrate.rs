@@ -32,11 +32,18 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 4)]
     frames: usize,
 
-    /// Frame offset for temporal sync between cameras.
-    /// Right frame index minus left frame index for the same event.
+    /// Temporal offset in milliseconds for syncing cameras.
+    /// Positive: right started earlier (skip right leading media).
+    /// Negative: left started earlier (skip left leading media).
     /// Omit to measure timing automatically. Use 0 for synchronized videos.
-    #[arg(long, allow_hyphen_values = true)]
-    sync_offset: Option<i64>,
+    #[arg(
+        id = "sync_offset_ms",
+        long = "sync-offset-ms",
+        value_name = "MS",
+        allow_hyphen_values = true,
+        value_parser = crate::parse_sync_offset_ms
+    )]
+    sync_offset_us: Option<i64>,
 
     /// Seconds to skip from the start of the recording.
     #[arg(long, default_value_t = 0.0)]
@@ -294,7 +301,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
                 skip_start_secs: args.skip_start,
                 skip_end_secs: args.skip_end,
             }),
-            sync_offset: args.sync_offset,
+            sync_offset_us: args.sync_offset_us,
             field_corners,
             framing_override,
         },
@@ -303,7 +310,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     )
     .map_err(|error| match error {
         reco_calibrate::video::CalibrateVideosError::TimingRequired => anyhow::anyhow!(
-            "Could not determine synchronization from IMU or audio. Rerun with --sync-offset <frames> (right frame minus left frame for the same event). Use 0 if the videos are synchronized."
+            "Could not determine synchronization from IMU or audio. Rerun with --sync-offset-ms <ms> (positive skips right leading media, negative skips left). Use 0 if the videos are synchronized."
         ),
         other => other.into(),
     })?;
@@ -438,12 +445,27 @@ mod tests {
         let defaults = Command::try_parse_from(["calibrate", "left.mp4", "right.mp4"])
             .unwrap()
             .args;
-        assert_eq!(defaults.sync_offset, None);
-        let explicit =
-            Command::try_parse_from(["calibrate", "left.mp4", "right.mp4", "--sync-offset", "0"])
-                .unwrap()
-                .args;
-        assert_eq!(explicit.sync_offset, Some(0));
+        assert_eq!(defaults.sync_offset_us, None);
+        let explicit = Command::try_parse_from([
+            "calibrate",
+            "left.mp4",
+            "right.mp4",
+            "--sync-offset-ms",
+            "0",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(explicit.sync_offset_us, Some(0));
+        let fractional = Command::try_parse_from([
+            "calibrate",
+            "left.mp4",
+            "right.mp4",
+            "--sync-offset-ms",
+            "-16.667",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(fractional.sync_offset_us, Some(-16_667));
         for obsolete in ["--estimate-optics", "--no-auto-imu"] {
             assert!(
                 Command::try_parse_from(["calibrate", "left.mp4", "right.mp4", obsolete]).is_err()

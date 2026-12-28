@@ -16,7 +16,7 @@ mod tests;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use reco_core::calibration::FrameSync;
+use reco_core::calibration::PairingSchedule;
 use reco_core::source::{AnalysisFrame, FrameSet, SourceError, SourceFrame};
 
 use self::buffer::{CursorRole, PacketRing, RingItem, plan_ring_sparse_skip};
@@ -1054,7 +1054,7 @@ pub(crate) enum TryRenderFrame {
 /// Multi-camera dual-cursor compressed packet-ring driver attached to [`crate::FileSource`].
 pub(crate) struct DualCursorRing {
     cameras: Vec<CameraRing>,
-    sync: FrameSync,
+    schedule: PairingSchedule,
     start_aligned: u64,
     analysis_aligned: u64,
     render_aligned: u64,
@@ -1069,7 +1069,7 @@ impl DualCursorRing {
     pub(crate) fn open(
         inputs: &[FileInput],
         expectations: &[CameraExpectation],
-        sync: FrameSync,
+        schedule: PairingSchedule,
         start_aligned: u64,
         max_bytes: usize,
         analysis_stride: usize,
@@ -1081,9 +1081,7 @@ impl DualCursorRing {
         let mut cameras = Vec::with_capacity(cam_count);
         let mut start_raws = Vec::with_capacity(cam_count);
         for (idx, (input, &exp)) in inputs.iter().zip(expectations).enumerate() {
-            let start_raw = sync
-                .camera_frame(cam_count, idx, start_aligned)
-                .unwrap_or(0);
+            let start_raw = schedule.camera_frame(idx, start_aligned).unwrap_or(0);
             let shared = backend.shared_hw_device().map_err(|e| SourceError::Read {
                 reason: format!("camera {idx}: {e}"),
             })?;
@@ -1111,7 +1109,7 @@ impl DualCursorRing {
         })?;
         Ok(Self {
             cameras,
-            sync,
+            schedule,
             start_aligned,
             analysis_aligned: start_aligned,
             render_aligned: start_aligned,
@@ -1286,12 +1284,11 @@ impl DualCursorRing {
         let mut wants = Vec::with_capacity(cam_count);
         let mut next_dues = Vec::with_capacity(cam_count);
         for idx in 0..cam_count {
-            let Some(want) = self.sync.camera_frame(cam_count, idx, aligned) else {
+            let Some(want) = self.schedule.camera_frame(idx, aligned) else {
                 return Ok(None);
             };
             wants.push(want);
-            next_dues
-                .push(next_due_aligned.and_then(|d| self.sync.camera_frame(cam_count, idx, d)));
+            next_dues.push(next_due_aligned.and_then(|d| self.schedule.camera_frame(idx, d)));
         }
         let budgets: Vec<Option<AnalysisBudget>> = if role == CursorRole::Analysis {
             let per_cam_cap = self.per_cam_cap();
@@ -1299,8 +1296,8 @@ impl DualCursorRing {
             (0..cam_count)
                 .map(|idx| {
                     let render_ceiling = self
-                        .sync
-                        .camera_frame(cam_count, idx, self.render_aligned)
+                        .schedule
+                        .camera_frame(idx, self.render_aligned)
                         .unwrap_or(wants[idx]);
                     Some(AnalysisBudget {
                         render_ceiling,

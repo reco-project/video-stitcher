@@ -4,7 +4,7 @@
 use std::sync::{Arc, mpsc::TryRecvError};
 
 use ffmpeg_next::Rational;
-use reco_core::calibration::FrameSync;
+use reco_core::calibration::{FrameSync, PairingSchedule};
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{
     AnalysisFrame, FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout,
@@ -73,7 +73,7 @@ pub struct FileSource {
     terminal: Option<Result<(), SourceError>>,
 }
 
-fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64> {
+fn frame_set_count(segments: &[Option<Vec<u64>>], schedule: &PairingSchedule) -> Option<u64> {
     if segments.is_empty() {
         return None;
     }
@@ -85,11 +85,7 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
             .try_fold(0u64, |sum, c| sum.checked_add(*c))?;
         totals.push(total);
     }
-    if totals.len() == 2 {
-        Some(sync.aligned_frame_count(totals[0], totals[1]))
-    } else {
-        totals.into_iter().min()
-    }
+    Some(schedule.aligned_frame_count(&totals))
 }
 
 fn frame_rate_mismatch(
@@ -134,7 +130,7 @@ struct Probe {
     color: ColorMetadata,
     matrix: YuvMatrix,
     rotations: Vec<i32>,
-    camera_fps: Vec<Option<f64>>,
+    schedule: PairingSchedule,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -422,16 +418,56 @@ impl Probe {
             all_segment_colors.extend(cam_segments);
         }
 
-        let rate = if probed.camera_rates.contains(&None) {
-            None
+        if inputs.len() > 1
+            && let Some((cam, span)) = probed
+                .camera_rate_nonuniform
+                .iter()
+                .enumerate()
+                .find_map(|(cam, span)| span.map(|s| (cam, s)))
+        {
+            return Err(SourceError::Init {
+                path: inputs[cam].first().display().to_string(),
+                reason: format!(
+                    "camera {cam} chained segments have inconsistent frame rates ({:.3} to {:.3} fps); multi-camera pairing requires a constant frame rate within each camera chain",
+                    f64::from(span.min.0) / f64::from(span.min.1),
+                    f64::from(span.max.0) / f64::from(span.max.1)
+                ),
+            });
+        }
+
+        let schedule = if probed
+            .camera_rates
+            .iter()
+            .all(|r| r.is_some_and(|r| r.0 > 0 && r.1 > 0))
+        {
+            let rates: Vec<(u32, u32)> = probed
+                .camera_rates
+                .iter()
+                .map(|r| {
+                    let r = r.unwrap();
+                    (r.0 as u32, r.1 as u32)
+                })
+                .collect();
+            PairingSchedule::new(&rates, sync).map_err(|e| SourceError::Init {
+                path: first.first().display().to_string(),
+                reason: e.to_string(),
+            })?
+        } else if inputs.len() != 2 || sync == FrameSync::ZERO {
+            PairingSchedule::identity(inputs.len())
         } else {
-            probed.camera_rates[0]
+            return Err(SourceError::Init {
+                path: first.first().display().to_string(),
+                reason: "cannot apply temporal sync offset/drift when input frame rate is unknown"
+                    .into(),
+            });
         };
         let info = SourceInfo {
             layout: StreamLayout::separate(sizes),
-            fps: rate.map_or(0.0, f64::from),
-            fps_rational: rate.map(|r| (r.0, r.1)),
-            total_frames: frame_set_count(&probed.counts, sync),
+            fps: schedule.output_fps().unwrap_or(0.0),
+            fps_rational: schedule
+                .output_fps_rational()
+                .map(|(n, d)| (n as i32, d as i32)),
+            total_frames: frame_set_count(&probed.counts, &schedule),
         };
         let (mut color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
@@ -460,11 +496,7 @@ impl Probe {
             color,
             matrix,
             rotations,
-            camera_fps: probed
-                .camera_rates
-                .into_iter()
-                .map(|r| r.map(f64::from))
-                .collect(),
+            schedule,
             counts: probed.counts,
             exact_counts: probed.exact_counts,
             seekable,
@@ -777,7 +809,6 @@ impl FileSource {
         );
         Ok(Self::new(
             inputs,
-            sync,
             probe,
             Backend::Host {
                 software_decode: effective_software,
@@ -807,7 +838,7 @@ impl FileSource {
         if let Some(warning) = fallback_warning {
             log::warn!("{warning}");
         }
-        Ok(Self::new(inputs, sync, probe, backend))
+        Ok(Self::new(inputs, probe, backend))
     }
 
     /// Attach frame-packed [`StackedGrid`] layout metadata to a single-stream file source.
@@ -849,7 +880,7 @@ impl FileSource {
         Ok(self)
     }
 
-    fn new(inputs: &[FileInput], sync: FrameSync, probe: Probe, backend: Backend) -> Self {
+    fn new(inputs: &[FileInput], probe: Probe, backend: Backend) -> Self {
         log::info!(
             "FileSource: {} ({:?})",
             backend.mode(),
@@ -861,7 +892,7 @@ impl FileSource {
             cleanup: DecoderTask::default(),
             inputs: Arc::new(DecodeInputs::new(
                 inputs,
-                sync,
+                probe.schedule.clone(),
                 backend,
                 &probe.seekable,
                 &probe.exact_counts,
@@ -899,11 +930,6 @@ impl FileSource {
     /// Stream rotation in degrees, or zero if this camera is absent.
     pub fn rotation(&self, camera: reco_core::geometry::CameraIndex) -> i32 {
         self.probe.rotations.get(camera).copied().unwrap_or(0)
-    }
-
-    /// Probed frame rate for `camera`, preserving per-camera nominal differences.
-    pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
-        self.probe.camera_fps.get(camera).copied().flatten()
     }
 
     /// Tracker resolving the per-camera codecs actually consumed during a run,
@@ -1457,8 +1483,16 @@ fn unique_report_warnings(reports: &[RecordingInspection]) -> Vec<&str> {
 
 type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, String)>;
 
+#[derive(Clone, Copy)]
+struct RateSpan {
+    min: (u32, u32),
+    max: (u32, u32),
+}
+
 struct ProbedRecordings {
     camera_rates: Vec<Option<Rational>>,
+    /// Per-camera rate span when chained segments differ by > 1 ppm.
+    camera_rate_nonuniform: Vec<Option<RateSpan>>,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -1472,6 +1506,7 @@ fn probe_recordings_with_first(
 ) -> ProbedRecordings {
     let mut known_fps = None;
     let mut camera_rates = Vec::with_capacity(inputs.len());
+    let mut camera_rate_nonuniform = Vec::with_capacity(inputs.len());
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
     let mut exact_counts = Vec::with_capacity(inputs.len());
@@ -1487,6 +1522,7 @@ fn probe_recordings_with_first(
             let mut cam_exact = Vec::with_capacity(input.len());
             let mut cam_seekable = true;
             let mut cam_rate = None;
+            let mut cam_rate_extrema: Option<RateSpan> = None;
             let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
@@ -1504,6 +1540,19 @@ fn probe_recordings_with_first(
                     };
                     match metadata {
                         Ok(m) => {
+                            if let Some(r) = m.rate.filter(|r| r.0 > 0 && r.1 > 0) {
+                                let pair = (r.0 as u32, r.1 as u32);
+                                let span = cam_rate_extrema.get_or_insert(RateSpan {
+                                    min: pair,
+                                    max: pair,
+                                });
+                                if crate::ffmpeg::decoder::compare_rates(pair, span.min).is_lt() {
+                                    span.min = pair;
+                                }
+                                if crate::ffmpeg::decoder::compare_rates(pair, span.max).is_gt() {
+                                    span.max = pair;
+                                }
+                            }
                             if index == 0 {
                                 issues.first_size = Some(m.size);
                                 issues.first_rate = m.rate.map(|r| (r.0, r.1));
@@ -1621,6 +1670,9 @@ fn probe_recordings_with_first(
                 .collect();
             exact_counts.push(cam_exact);
             camera_rates.push(cam_rate);
+            let nonuniform = cam_rate_extrema
+                .filter(|span| !crate::ffmpeg::decoder::rates_within_1ppm(span.min, span.max));
+            camera_rate_nonuniform.push(nonuniform);
             seekable.push(cam_seekable);
             chain_colors.push(
                 cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
@@ -1644,10 +1696,10 @@ fn probe_recordings_with_first(
                 if let (Some(left), Some(right)) = (first.1, settings.1)
                     && left != right
                 {
+                    let left_fps = f64::from(left.0) / f64::from(left.1);
+                    let right_fps = f64::from(right.0) / f64::from(right.1);
                     diffs.push(format!(
-                        "Camera frame rates differ: {:.3} and {:.3} fps. Reco pairs frames without resampling. Different rates can drift; use the same frame rate.",
-                        f64::from(left.0) / f64::from(left.1),
-                        f64::from(right.0) / f64::from(right.1)
+                        "Camera frame rates differ: {left_fps:.3} and {right_fps:.3} fps. Reco pairs frames at the slowest camera rate without frame interpolation."
                     ));
                 }
                 if !diffs.is_empty() {
@@ -1668,6 +1720,7 @@ fn probe_recordings_with_first(
 
     ProbedRecordings {
         camera_rates,
+        camera_rate_nonuniform,
         counts,
         exact_counts,
         seekable,

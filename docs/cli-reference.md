@@ -39,16 +39,16 @@ reco stitch left.mp4 right.mp4 -c match.json -o recording.mkv --container mkv \
 
 ## `reco calibrate`
 
-Compute and verify camera alignment from overlapping footage, outputting a Schema v3 calibration JSON.
+Compute and verify camera alignment from overlapping footage, outputting a Schema v4 calibration JSON.
 
 ```bash
 # Auto-sync via audio (with IMU fallback) and verify on held-out frames
 reco calibrate left.mp4 right.mp4 -o match.json
 
-# Explicit lens profiles, known frame offset, and trim windows
+# Explicit lens profiles, known temporal offset (ms), and trim windows
 reco calibrate left.mp4 right.mp4 \
   --left-profile lens.json --right-profile lens.json \
-  --sync-offset 0 --skip-start 10 --skip-end 10 --frames 6 -o match.json
+  --sync-offset-ms 0 --skip-start 10 --skip-end 10 --frames 6 -o match.json
 
 # Optional field-corner leveling (and blind touchline straightening) without IMU
 reco calibrate left.mp4 right.mp4 \
@@ -65,7 +65,7 @@ Open an interactive GPU preview window to inspect stitching, pan/zoom framing, a
 ```bash
 reco preview left.mp4 right.mp4 -c match.json
 reco preview "left_1.mp4;left_2.mp4" "right_1.mp4;right_2.mp4" -c match.json \
-  --width 1600 --height 900 --sync-offset -2 --blend 0.05 --rig-tilt 1.5
+  --width 1600 --height 900 --sync-offset-ms -66.7 --blend 0.05 --rig-tilt 1.5
 ```
 
 <!-- generated:cli:preview -->
