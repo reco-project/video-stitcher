@@ -13,8 +13,8 @@ use thiserror::Error;
 use crate::FileInput;
 
 use super::decoder::{
-    DecodeError, VideoDecoder, avio_error, compare_rates, context_first_packet_is_irap,
-    exact_frame_count, is_input_seekable, is_non_seekable_seek_error, packet_nal_format,
+    DecodeError, ExactIndexCheck, VideoDecoder, avio_error, check_indexed_cfr, compare_rates,
+    context_first_packet_is_irap, is_input_seekable, is_non_seekable_seek_error, packet_nal_format,
     packet_starts_with_irap, rates_within_1ppm, stream_frame_rate, stream_rotation,
 };
 
@@ -389,76 +389,6 @@ fn validate_ffmpeg_path(path: &Path) -> Result<&str, CalibrationIoError> {
     Ok(raw)
 }
 
-enum ExactIndexCheck {
-    /// Complete, strictly monotonic, non-discarding, CFR-consistent per-frame index.
-    ExactCfr(u64),
-    /// Complete per-frame index exists, but frame timestamps deviate from constant `fps`
-    /// (dropped frames / VFR gap) by >= 0.5 frame interval.
-    VfrGap {
-        indexed_frames: u64,
-        duration_secs: f64,
-    },
-    /// No complete per-frame index (e.g. Matroska, MPEG-TS, fragmented MP4, edit-list MP4).
-    Unavailable,
-}
-
-/// Inspect `stream`'s `AVIndexEntry` table for a complete, strictly monotonic,
-/// non-discarding, constant-frame-rate per-frame index by layering a CFR check onto
-/// [`exact_frame_count`] (which already rejects fragmented MP4s, truncated payloads,
-/// edit-list trims, and incomplete indexes).
-fn stream_exact_frame_index(
-    ictx: &ffmpeg::format::context::Input,
-    stream: &ffmpeg::Stream<'_>,
-    fps: f64,
-) -> ExactIndexCheck {
-    if !fps.is_finite() || fps <= 0.0 {
-        return ExactIndexCheck::Unavailable;
-    }
-    let Some(count) = exact_frame_count(ictx, stream) else {
-        return ExactIndexCheck::Unavailable;
-    };
-    let tb = stream.time_base();
-    if tb.0 <= 0 || tb.1 <= 0 {
-        return ExactIndexCheck::Unavailable;
-    }
-    let tb_secs = f64::from(tb);
-    let frame_dur = 1.0 / fps;
-    let half_frame = 0.5 / fps;
-
-    // SAFETY: `exact_frame_count` verified `count` valid, strictly monotonic,
-    // non-discarding `AVIndexEntry` entries on this live `AVStream`.
-    unsafe {
-        let st_ptr = stream.as_ptr().cast_mut();
-        let entry_count = count as i32;
-        let first = (*ffi::avformat_index_get_entry(st_ptr, 0)).timestamp;
-        let mut prev = first;
-        let mut has_vfr_gap = false;
-        for idx in 1..entry_count {
-            let ts = (*ffi::avformat_index_get_entry(st_ptr, idx)).timestamp;
-            let step_secs = (ts - prev) as f64 * tb_secs;
-            let actual_secs = (ts - first) as f64 * tb_secs;
-            let expected_secs = idx as f64 / fps;
-            if (step_secs - frame_dur).abs() >= half_frame
-                || (actual_secs - expected_secs).abs() >= half_frame
-            {
-                has_vfr_gap = true;
-            }
-            prev = ts;
-        }
-        let duration = stream.duration();
-        let nominal_dur = count as f64 / fps;
-        let stream_dur_secs = (duration > 0).then_some(duration as f64 * tb_secs);
-        let indexed_span_secs = (prev - first) as f64 * tb_secs + frame_dur;
-        if has_vfr_gap || stream_dur_secs.is_some_and(|d| (d - nominal_dur).abs() >= half_frame) {
-            return ExactIndexCheck::VfrGap {
-                indexed_frames: count,
-                duration_secs: stream_dur_secs.unwrap_or(indexed_span_secs),
-            };
-        }
-        ExactIndexCheck::ExactCfr(count)
-    }
-}
-
 fn packet_is_discard(packet: &ffmpeg::Packet) -> bool {
     // SAFETY: `packet` owns a live `AVPacket`. Reading raw `flags` avoids `ffmpeg-next`'s
     // `Packet::flags()` truncation, which strips `AV_PKT_FLAG_DISCARD`.
@@ -763,7 +693,7 @@ fn probe_single_segment(
     let index_check = if seekable {
         match ictx
             .stream(video_index)
-            .map(|s| stream_exact_frame_index(&ictx, &s, fps))
+            .map(|s| check_indexed_cfr(&ictx, &s, fps))
             .unwrap_or(ExactIndexCheck::Unavailable)
         {
             ExactIndexCheck::ExactCfr(n) => {

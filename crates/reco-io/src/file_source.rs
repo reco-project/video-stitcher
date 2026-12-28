@@ -448,10 +448,41 @@ impl Probe {
                     (r.0 as u32, r.1 as u32)
                 })
                 .collect();
+            let mixed_fps = rates.windows(2).any(|w| {
+                crate::ffmpeg::decoder::compare_rates(w[0], w[1]) != std::cmp::Ordering::Equal
+            });
+            if mixed_fps
+                && let Some((cam, (path, frames, dur_secs))) = probed
+                    .camera_vfr_gap
+                    .iter()
+                    .enumerate()
+                    .find_map(|(cam, gap)| gap.as_ref().map(|g| (cam, g)))
+            {
+                return Err(SourceError::Init {
+                    path: path.display().to_string(),
+                    reason: format!(
+                        "camera {cam} has variable frame timing or frame gap ({frames} frames over {dur_secs:.3}s); mixed-FPS pairing requires constant-frame-rate (CFR) inputs"
+                    ),
+                });
+            }
             PairingSchedule::new(&rates, sync).map_err(|e| SourceError::Init {
                 path: first.first().display().to_string(),
                 reason: e.to_string(),
             })?
+        } else if inputs.len() > 1
+            && probed
+                .overall_known_fps
+                .is_some_and(|span| !crate::ffmpeg::decoder::rates_within_1ppm(span.min, span.max))
+        {
+            let span = probed.overall_known_fps.unwrap();
+            return Err(SourceError::Init {
+                path: first.first().display().to_string(),
+                reason: format!(
+                    "frame rate mismatch: inputs range from {:.2} to {:.2} fps and cannot pair mixed-FPS cameras when one or more segments have unknown frame rate",
+                    f64::from(span.min.0) / f64::from(span.min.1),
+                    f64::from(span.max.0) / f64::from(span.max.1)
+                ),
+            });
         } else if inputs.len() != 2 || sync == FrameSync::ZERO {
             PairingSchedule::identity(inputs.len())
         } else {
@@ -1493,6 +1524,10 @@ struct ProbedRecordings {
     camera_rates: Vec<Option<Rational>>,
     /// Per-camera rate span when chained segments differ by > 1 ppm.
     camera_rate_nonuniform: Vec<Option<RateSpan>>,
+    /// Global min/max rate across all known segments of all cameras.
+    overall_known_fps: Option<RateSpan>,
+    /// First detected indexed VFR gap `(path, indexed_frames, duration_secs)` per camera.
+    camera_vfr_gap: Vec<Option<(std::path::PathBuf, u64, f64)>>,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -1504,9 +1539,10 @@ fn probe_recordings_with_first(
     inputs: &[FileInput],
     first_segments: &[Option<crate::ffmpeg::decoder::RecordingMetadata>],
 ) -> ProbedRecordings {
-    let mut known_fps = None;
+    let mut overall_known_fps: Option<RateSpan> = None;
     let mut camera_rates = Vec::with_capacity(inputs.len());
     let mut camera_rate_nonuniform = Vec::with_capacity(inputs.len());
+    let mut camera_vfr_gap = Vec::with_capacity(inputs.len());
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
     let mut exact_counts = Vec::with_capacity(inputs.len());
@@ -1522,7 +1558,9 @@ fn probe_recordings_with_first(
             let mut cam_exact = Vec::with_capacity(input.len());
             let mut cam_seekable = true;
             let mut cam_rate = None;
+            let mut cam_known_fps = None;
             let mut cam_rate_extrema: Option<RateSpan> = None;
+            let mut cam_vfr: Option<(std::path::PathBuf, u64, f64)> = None;
             let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
@@ -1552,6 +1590,21 @@ fn probe_recordings_with_first(
                                 if crate::ffmpeg::decoder::compare_rates(pair, span.max).is_gt() {
                                     span.max = pair;
                                 }
+                                let global = overall_known_fps.get_or_insert(RateSpan {
+                                    min: pair,
+                                    max: pair,
+                                });
+                                if crate::ffmpeg::decoder::compare_rates(pair, global.min).is_lt() {
+                                    global.min = pair;
+                                }
+                                if crate::ffmpeg::decoder::compare_rates(pair, global.max).is_gt() {
+                                    global.max = pair;
+                                }
+                            }
+                            if cam_vfr.is_none()
+                                && let Some((frames, dur_secs)) = m.vfr_gap
+                            {
+                                cam_vfr = Some((path.clone(), frames, dur_secs));
                             }
                             if index == 0 {
                                 issues.first_size = Some(m.size);
@@ -1561,7 +1614,7 @@ fn probe_recordings_with_first(
                             } else if m.rate.is_none() {
                                 cam_rate = None;
                             }
-                            if let Some(reason) = frame_rate_mismatch(&mut known_fps, m.rate)
+                            if let Some(reason) = frame_rate_mismatch(&mut cam_known_fps, m.rate)
                                 && cam_color.as_ref().is_some_and(Result::is_ok)
                             {
                                 cam_color = Some(Err((path.clone(), reason)));
@@ -1673,6 +1726,7 @@ fn probe_recordings_with_first(
             let nonuniform = cam_rate_extrema
                 .filter(|span| !crate::ffmpeg::decoder::rates_within_1ppm(span.min, span.max));
             camera_rate_nonuniform.push(nonuniform);
+            camera_vfr_gap.push(cam_vfr);
             seekable.push(cam_seekable);
             chain_colors.push(
                 cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
@@ -1721,6 +1775,8 @@ fn probe_recordings_with_first(
     ProbedRecordings {
         camera_rates,
         camera_rate_nonuniform,
+        overall_known_fps,
+        camera_vfr_gap,
         counts,
         exact_counts,
         seekable,

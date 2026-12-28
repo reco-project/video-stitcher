@@ -85,6 +85,89 @@ pub(crate) fn rates_within_1ppm(a: (u32, u32), b: (u32, u32)) -> bool {
     (hi - lo) * 1_000_000 <= hi
 }
 
+/// Result of checking a stream's complete `AVIndexEntry` table for constant-frame-rate timing.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::ffmpeg) enum ExactIndexCheck {
+    /// Complete, strictly monotonic, non-discarding, CFR-consistent per-frame index.
+    ExactCfr(u64),
+    /// Complete per-frame index exists, but frame timestamps deviate from constant `fps`
+    /// (dropped frames / VFR gap) by >= 0.5 frame interval.
+    VfrGap {
+        indexed_frames: u64,
+        duration_secs: f64,
+    },
+    /// No complete per-frame index (e.g. Matroska, MPEG-TS, fragmented MP4, edit-list MP4).
+    Unavailable,
+}
+
+/// Check constant-frame-rate consistency of a verified per-frame `AVIndexEntry` table
+/// whose exact entry count was already validated by [`exact_frame_count`].
+///
+/// Inspects in-memory indexed sample timestamps (DTS in MOV/MP4) without scanning media
+/// payloads or parsing custom `ctts` boxes, matching `calibration_io`'s open-time contract.
+pub(in crate::ffmpeg) fn check_indexed_cfr_with_count(
+    stream: &ffmpeg::Stream<'_>,
+    exact_frames: Option<u64>,
+    fps: f64,
+) -> ExactIndexCheck {
+    if !fps.is_finite() || fps <= 0.0 {
+        return ExactIndexCheck::Unavailable;
+    }
+    let Some(count) = exact_frames else {
+        return ExactIndexCheck::Unavailable;
+    };
+    let tb = stream.time_base();
+    if tb.0 <= 0 || tb.1 <= 0 {
+        return ExactIndexCheck::Unavailable;
+    }
+    let tb_secs = f64::from(tb);
+    let frame_dur = 1.0 / fps;
+    let half_frame = 0.5 / fps;
+
+    // SAFETY: `exact_frame_count` verified `count` valid, strictly monotonic,
+    // non-discarding `AVIndexEntry` entries on this live `AVStream`.
+    unsafe {
+        let st_ptr = stream.as_ptr().cast_mut();
+        let entry_count = count as i32;
+        let first = (*ffi::avformat_index_get_entry(st_ptr, 0)).timestamp;
+        let mut prev = first;
+        let mut has_vfr_gap = false;
+        for idx in 1..entry_count {
+            let ts = (*ffi::avformat_index_get_entry(st_ptr, idx)).timestamp;
+            let step_secs = (ts - prev) as f64 * tb_secs;
+            let actual_secs = (ts - first) as f64 * tb_secs;
+            let expected_secs = idx as f64 / fps;
+            if (step_secs - frame_dur).abs() >= half_frame
+                || (actual_secs - expected_secs).abs() >= half_frame
+            {
+                has_vfr_gap = true;
+            }
+            prev = ts;
+        }
+        let duration = stream.duration();
+        let nominal_dur = count as f64 / fps;
+        let stream_dur_secs = (duration > 0).then_some(duration as f64 * tb_secs);
+        let indexed_span_secs = (prev - first) as f64 * tb_secs + frame_dur;
+        if has_vfr_gap || stream_dur_secs.is_some_and(|d| (d - nominal_dur).abs() >= half_frame) {
+            return ExactIndexCheck::VfrGap {
+                indexed_frames: count,
+                duration_secs: stream_dur_secs.unwrap_or(indexed_span_secs),
+            };
+        }
+        ExactIndexCheck::ExactCfr(count)
+    }
+}
+
+/// Inspect `stream`'s `AVIndexEntry` table for a complete, strictly monotonic,
+/// non-discarding, constant-frame-rate per-frame index.
+pub(in crate::ffmpeg) fn check_indexed_cfr(
+    context: &ffmpeg::format::context::Input,
+    stream: &ffmpeg::Stream<'_>,
+    fps: f64,
+) -> ExactIndexCheck {
+    check_indexed_cfr_with_count(stream, exact_frame_count(context, stream), fps)
+}
+
 /// Container metadata for chain compatibility checks, without decoding frames.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordingMetadata {
@@ -92,6 +175,9 @@ pub(crate) struct RecordingMetadata {
     /// Exact frame count when the container exposes a complete, strictly
     /// monotonic, non-discarding per-frame `AVIndexEntry` table.
     pub exact_frames: Option<u64>,
+    /// Detected VFR gap `(indexed_frames, duration_secs)` when `exact_frames` is present
+    /// but sample timing deviates from `rate` by >= 0.5 frame interval.
+    pub vfr_gap: Option<(u64, f64)>,
     pub size: (u32, u32),
     pub rate: Option<ffmpeg::Rational>,
     pub rotation: i32,
@@ -421,9 +507,21 @@ pub(super) fn recording_metadata_from_context(
     };
     let (full_range, color) = stream_color(&stream);
     let rate = stream_frame_rate(context, &stream, codec_rate);
+    let exact_frames = exact_frame_count(context, &stream);
+    let vfr_gap = rate.and_then(|r| {
+        let fps = f64::from(r.0) / f64::from(r.1);
+        match check_indexed_cfr_with_count(&stream, exact_frames, fps) {
+            ExactIndexCheck::VfrGap {
+                indexed_frames,
+                duration_secs,
+            } => Some((indexed_frames, duration_secs)),
+            _ => None,
+        }
+    });
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration(), rate),
-        exact_frames: exact_frame_count(context, &stream),
+        exact_frames,
+        vfr_gap,
         size,
         rate,
         rotation: stream_rotation(&stream),

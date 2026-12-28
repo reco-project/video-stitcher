@@ -89,7 +89,7 @@ impl ClockSyncEstimate {
     }
 
     /// Round the temporal offset at overlap start to the nearest video frame at `fps`.
-    #[cfg(any(feature = "io", test))]
+    #[cfg(test)]
     pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
         (self.aligned_offset_secs() * fps).round() as i64
     }

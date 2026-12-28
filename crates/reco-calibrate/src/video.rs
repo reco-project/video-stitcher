@@ -282,7 +282,7 @@ fn sync_from_audio(
     let left_dur = pipeline.left_duration_secs();
     let right_dur = pipeline.right_duration_secs();
     let dur = left_dur.min(right_dur);
-    let fps = pipeline.fps();
+    let rates = [left_probe.fps_rational, right_probe.fps_rational];
 
     // Step 1: Wide initial lock (up to 60 s).
     check_interrupted(interrupted)?;
@@ -359,7 +359,7 @@ fn sync_from_audio(
         }
     };
 
-    let est = resolve_audio_clock(first_probe, late_l, fps, drift_probe)?;
+    let est = resolve_audio_clock_for_rates(first_probe, late_l, rates, drift_probe)?;
     pipeline.apply_audio_sync(est);
     Ok(())
 }
@@ -416,12 +416,40 @@ fn retry_short_clock(
     Ok(None)
 }
 
+fn scheduled_start_pair(
+    est: &audio_sync::ClockSyncEstimate,
+    rates: [(u32, u32); 2],
+) -> Option<(u64, u64)> {
+    let sync = reco_core::calibration::FrameSync::with_offset_us(est.aligned_offset_us()).ok()?;
+    let sched = reco_core::calibration::PairingSchedule::new(&rates, sync).ok()?;
+    Some((sched.camera_frame(0, 0)?, sched.camera_frame(1, 0)?))
+}
+
+#[cfg(test)]
 fn resolve_audio_clock(
     first_probe: DriftProbe,
     late_l: f64,
     fps: f64,
+    drift_probe: impl FnMut(f64, f64, &str) -> ProbeResult,
+) -> Result<audio_sync::ClockSyncEstimate, CalibrateVideosError> {
+    let rate = if (fps - 30_000.0 / 1001.0).abs() < 1e-9 {
+        (30_000, 1001)
+    } else if (fps - 60_000.0 / 1001.0).abs() < 1e-9 {
+        (60_000, 1001)
+    } else {
+        ((fps * 1000.0).round().max(1.0) as u32, 1000)
+    };
+    resolve_audio_clock_for_rates(first_probe, late_l, [rate, rate], drift_probe)
+}
+
+fn resolve_audio_clock_for_rates(
+    first_probe: DriftProbe,
+    late_l: f64,
+    rates: [(u32, u32); 2],
     mut drift_probe: impl FnMut(f64, f64, &str) -> ProbeResult,
 ) -> Result<audio_sync::ClockSyncEstimate, CalibrateVideosError> {
+    let fps = (f64::from(rates[0].0) / f64::from(rates[0].1))
+        .max(f64::from(rates[1].0) / f64::from(rates[1].1));
     let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
     let mut probes = Vec::with_capacity(5);
     probes.push(first_probe);
@@ -564,12 +592,14 @@ fn resolve_audio_clock(
             };
             if !early_fits {
                 if let Some(tail) = later {
-                    // A stationary tail can independently confirm the same start frame.
+                    // A stationary tail can independently confirm the same scheduled starting frames.
                     if tail.drift_ppm == 0.0 {
                         return fit(&probes[..1])
                             .ok()
                             .filter(|start| {
-                                tail.offset_frames_rounded(fps) == start.offset_frames_rounded(fps)
+                                scheduled_start_pair(&tail, rates)
+                                    .zip(scheduled_start_pair(start, rates))
+                                    .is_some_and(|(t, s)| t == s)
                             })
                             .ok_or(CalibrateVideosError::TimingRequired);
                     }
@@ -736,7 +766,6 @@ pub fn calibrate_videos(
     );
     check_interrupted(interrupted)?;
     let right_probe = calibration_io::probe_video(right_video)?;
-    let fps = left_probe.fps;
     let left_info = VideoInfo::from_probe(&left_probe);
     let right_info = VideoInfo::from_probe(&right_probe);
 
@@ -818,8 +847,11 @@ pub fn calibrate_videos(
         .sync_offset_us()
         .ok_or(CalibrateVideosError::TimingRequired)?;
     log::info!(
-        "extracting {} frames (fps: {fps:.1}, sync_offset_us: {offset_us} ({:+.3} ms), sync_drift_ppm: {:+.2})",
+        "extracting {} frames (left: {:.3} fps, right: {:.3} fps, output: {:.3} fps, sync_offset_us: {offset_us} ({:+.3} ms), sync_drift_ppm: {:+.2})",
         left_indices.len(),
+        left_probe.fps,
+        right_probe.fps,
+        pipeline.output_fps(),
         offset_us as f64 / 1000.0,
         pipeline.sync_drift_ppm(),
     );
@@ -1369,6 +1401,28 @@ mod tests {
                 "{result:?}"
             );
         }
+
+        // Mixed-FPS regression: 2.244879s and ~2.2252s both round to 67 at 30000/1001,
+        // but select different right starting ordinals (54 vs 53) at 24 fps and must reject.
+        let mixed = resolve_audio_clock_for_rates(
+            probe(28.877561, 2.244878893),
+            81.0,
+            [(30_000, 1001), (24, 1)],
+            |left, _, _| {
+                Ok(match left {
+                    60.0 => None,
+                    81.0 => Some(probe(88.387389, 2.225222248)),
+                    55.0 => Some(probe(62.387465, 2.225070413)),
+                    74.0 => Some(probe(76.887345, 2.225310870)),
+                    0.0 => Some(probe(7.38, 2.244878893)),
+                    _ => panic!("unexpected probe {left}"),
+                })
+            },
+        );
+        assert!(
+            matches!(mixed, Err(CalibrateVideosError::TimingRequired)),
+            "expected mixed-FPS differing start ordinals to reject: {mixed:?}"
+        );
     }
 
     #[test]
@@ -2672,5 +2726,149 @@ mod tests {
             "expected ~{drift_ppm:+.1} ppm drift across multi-chapter chain, got {:+.2} ppm",
             pipeline.sync_drift_ppm()
         );
+    }
+
+    #[test]
+    fn mixed_fps_audio_sync_and_frame_extraction_pair_exact_timestamps() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        reco_io::init();
+        let dir = TestDir::new("mixed_fps_audio_extract");
+        let sr = 16_000usize;
+        let dur_secs = 12usize;
+        let total_samples = dur_secs * sr;
+
+        // Deterministic broadband audio signal with +0.500s right lag.
+        let mut seed = 0x51a7_9b23_u64;
+        let left_pcm: Vec<i16> = (0..total_samples)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 48) as i16) / 3
+            })
+            .collect();
+        let offset_secs = 0.500_f64;
+        let shift = (offset_secs * sr as f64).round() as usize;
+        let right_pcm: Vec<i16> = (0..total_samples)
+            .map(|i| if i < shift { 0 } else { left_pcm[i - shift] })
+            .collect();
+
+        let write_wav = |path: &Path, samples: &[i16]| {
+            let data_bytes = (samples.len() * 2) as u32;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&(sr as u32).to_le_bytes());
+            buf.extend_from_slice(&((sr * 2) as u32).to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in samples {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(path, buf).expect("write wav");
+        };
+
+        let l_wav = dir.0.join("l.wav");
+        let r_wav = dir.0.join("r.wav");
+        write_wav(&l_wav, &left_pcm);
+        write_wav(&r_wav, &right_pcm);
+
+        let mux = |mp4: &Path, wav: &Path, fps: u32| {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c=gray:s=128x96:r={fps}:d={dur_secs}"),
+                    "-i",
+                    wav.to_str().unwrap(),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-bf",
+                    "2",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    mp4.to_str().unwrap(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run ffmpeg");
+            assert!(status.success());
+        };
+
+        for (tag, l_fps, r_fps) in [("30_60", 30_u32, 60_u32), ("60_30", 60_u32, 30_u32)] {
+            let l_mp4 = dir.0.join(format!("l_{tag}.mp4"));
+            let r_mp4 = dir.0.join(format!("r_{tag}.mp4"));
+            mux(&l_mp4, &l_wav, l_fps);
+            mux(&r_mp4, &r_wav, r_fps);
+
+            let lp = calibration_io::probe_video(&FileInput::single(&l_mp4)).unwrap();
+            let rp = calibration_io::probe_video(&FileInput::single(&r_mp4)).unwrap();
+            assert_eq!(lp.fps_rational, (l_fps, 1));
+            assert_eq!(rp.fps_rational, (r_fps, 1));
+
+            let mut pipeline = CalibrationPipeline::new(
+                VideoInfo::from_probe(&lp),
+                VideoInfo::from_probe(&rp),
+                CalibrationConfig {
+                    num_frames: 5,
+                    skip_start_secs: 1.0,
+                    skip_end_secs: 1.0,
+                },
+            )
+            .unwrap();
+            assert_eq!(pipeline.output_fps(), 30.0);
+
+            sync_from_audio(
+                &mut pipeline,
+                &lp,
+                &rp,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            let offset_us = pipeline.sync_offset_us().unwrap();
+            assert!(
+                (offset_us - 500_000).abs() < 5_000,
+                "{tag}: expected ~+500_000 us, got {offset_us}"
+            );
+
+            let (l_idx, r_idx) = pipeline.frame_indices();
+            assert_eq!(l_idx.len(), 5);
+            assert_eq!(r_idx.len(), 5);
+            let l_frames = lp.extract_luma_frames(&l_idx, 128, |_, _| {}).unwrap();
+            let r_frames = rp.extract_luma_frames(&r_idx, 128, |_, _| {}).unwrap();
+            assert_eq!(l_frames.len(), 5);
+            assert_eq!(r_frames.len(), 5);
+
+            // Every extracted pair's presentation timestamps must agree within half the faster
+            // camera's frame period (~8.33 ms + container rounding) after removing sync_offset_us.
+            for (lf, rf) in l_frames.iter().zip(&r_frames) {
+                let skew_us = (rf.timestamp_us - lf.timestamp_us - offset_us).abs();
+                assert!(
+                    skew_us <= 10_000,
+                    "{tag}: extracted pair skew {skew_us} us (l={} us, r={} us, off={offset_us} us)",
+                    lf.timestamp_us,
+                    rf.timestamp_us
+                );
+            }
+        }
     }
 }

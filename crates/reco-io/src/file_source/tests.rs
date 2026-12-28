@@ -3285,3 +3285,363 @@ fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
         "edit-list trimmed clip total_frames must match visible decoded frames"
     );
 }
+
+#[test]
+fn mixed_fps_pairing_parity_across_sequential_seek_sparse_and_packet_ring() {
+    use reco_core::source::AnalysisFrame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fps30 = dir.path().join("c30.mp4");
+    let fps60 = dir.path().join("c60.mp4");
+    let fps60_bf_nz = dir.path().join("c60_bf_nz.mp4");
+    let fps24 = dir.path().join("c24.mp4");
+    let ch30_a = dir.path().join("ch30_a.mp4");
+    let ch30_b = dir.path().join("ch30_b.mp4");
+    let ch60_a = dir.path().join("ch60_a.mp4");
+    let ch60_b = dir.path().join("ch60_b.mp4");
+    let ch60_c = dir.path().join("ch60_c.mp4");
+
+    // Zero-delay indexed fixtures (GOP=6 on 60 fps so stride=3 lands directly on keyframe 6).
+    write_indexed(
+        &fps30,
+        "libx264",
+        60,
+        6,
+        0,
+        FIXED_GOP_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed(
+        &fps60,
+        "libx264",
+        120,
+        6,
+        0,
+        FIXED_GOP_H264,
+        &[],
+        (1, 60),
+        (60, 1),
+        |i| i as i64,
+        0,
+    );
+    // B-frames (bf=2) + nonzero PTS origin (+120 ticks = +2s).
+    write_indexed(
+        &fps60_bf_nz,
+        "libx264",
+        120,
+        12,
+        2,
+        FIXED_GOP_H264,
+        &[],
+        (1, 60),
+        (60, 1),
+        |i| 120 + i as i64,
+        0,
+    );
+    write_indexed(
+        &fps24,
+        "libx264",
+        48,
+        12,
+        0,
+        FIXED_GOP_H264,
+        &[],
+        (1, 24),
+        (24, 1),
+        |i| i as i64,
+        0,
+    );
+    // Asymmetric chained chapters: [25, 35] at 30 fps vs [40, 40, 40] at 60 fps.
+    write_indexed(
+        &ch30_a,
+        "libx264",
+        25,
+        10,
+        0,
+        FIXED_GOP_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed(
+        &ch30_b,
+        "libx264",
+        35,
+        10,
+        0,
+        FIXED_GOP_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        25,
+    );
+    for (idx, p) in [&ch60_a, &ch60_b, &ch60_c].into_iter().enumerate() {
+        write_indexed(
+            p,
+            "libx264",
+            40,
+            10,
+            0,
+            FIXED_GOP_H264,
+            &[],
+            (1, 60),
+            (60, 1),
+            |i| i as i64,
+            idx * 40,
+        );
+    }
+
+    struct MixedCase {
+        label: &'static str,
+        inputs: [FileInput; 2],
+        rates: [(u32, u32); 2],
+        totals: [u64; 2],
+        sync: FrameSync,
+    }
+    let cases = [
+        MixedCase {
+            label: "30+60_pos_offset_pos_drift",
+            inputs: [FileInput::single(&fps30), FileInput::single(&fps60)],
+            rates: [(30, 1), (60, 1)],
+            totals: [60, 120],
+            sync: FrameSync::new(12_500, 10_000.0).unwrap(),
+        },
+        MixedCase {
+            label: "60+30_neg_offset_neg_drift_repeat",
+            inputs: [FileInput::single(&fps60), FileInput::single(&fps30)],
+            rates: [(60, 1), (30, 1)],
+            totals: [120, 60],
+            sync: FrameSync::new(-12_500, -10_000.0).unwrap(),
+        },
+        MixedCase {
+            label: "30+60_bframes_nonzero_pts",
+            inputs: [FileInput::single(&fps30), FileInput::single(&fps60_bf_nz)],
+            rates: [(30, 1), (60, 1)],
+            totals: [60, 120],
+            sync: FrameSync::new(50_000, 0.0).unwrap(),
+        },
+        MixedCase {
+            label: "24+60_fractional_decimation",
+            inputs: [FileInput::single(&fps24), FileInput::single(&fps60)],
+            rates: [(24, 1), (60, 1)],
+            totals: [48, 120],
+            sync: FrameSync::new(10_000, 0.0).unwrap(),
+        },
+        MixedCase {
+            label: "asymmetric_chapters_30+60",
+            inputs: [
+                FileInput::from_segments(vec![ch30_a, ch30_b]).unwrap(),
+                FileInput::from_segments(vec![ch60_a, ch60_b, ch60_c]).unwrap(),
+            ],
+            rates: [(30, 1), (60, 1)],
+            totals: [60, 120],
+            sync: FrameSync::new(100_000, -10_000.0).unwrap(),
+        },
+    ];
+
+    for MixedCase {
+        label,
+        inputs,
+        rates,
+        totals,
+        sync,
+    } in cases
+    {
+        let sched = PairingSchedule::new(&rates, sync).unwrap();
+        let expected_total = sched.aligned_frame_count(&totals);
+        let expected: Vec<(u64, u64)> = (0..expected_total)
+            .map(|n| {
+                (
+                    sched.camera_frame(0, n).unwrap(),
+                    sched.camera_frame(1, n).unwrap(),
+                )
+            })
+            .collect();
+
+        // 1. Dense sequential decode.
+        let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
+        assert_eq!(
+            src.info().fps_rational,
+            sched
+                .output_fps_rational()
+                .map(|(n, d)| (n as i32, d as i32)),
+            "{label}: output fps_rational"
+        );
+        assert_eq!(src.total_frames(), Some(expected_total), "{label}: total");
+        let mut dense = Vec::new();
+        while let Some(f) = src.next_frame().unwrap() {
+            dense.push((decode_index(&f, 0) as u64, decode_index(&f, 1) as u64));
+        }
+        assert_eq!(dense, expected, "{label}: dense sequential mismatch");
+
+        // 2. Exact seek (backward + forward) and short_forward seek preserve pairing phase.
+        for target in [0_u64, 1, 7, 25, expected_total.saturating_sub(1), 3] {
+            if target >= expected_total {
+                continue;
+            }
+            src.seek_exact(target).unwrap();
+            let f = src.next_frame().unwrap().expect("seek_exact frame");
+            assert_eq!(
+                (decode_index(&f, 0) as u64, decode_index(&f, 1) as u64),
+                expected[target as usize],
+                "{label}: seek_exact({target})"
+            );
+            // Short-forward seek (+5 aligned frames) without resetting phase.
+            if target + 5 < expected_total {
+                src.seek(target + 5).unwrap();
+                let f2 = src.next_frame().unwrap().expect("short_forward frame");
+                assert_eq!(
+                    (decode_index(&f2, 0) as u64, decode_index(&f2, 1) as u64),
+                    expected[(target + 5) as usize],
+                    "{label}: short_forward({})",
+                    target + 5
+                );
+            }
+        }
+
+        // 3. TwoPass sparse analysis (stride=3).
+        src.seek_exact(0).unwrap();
+        src.set_analysis_stride(3);
+        let mut sparse_seen = Vec::new();
+        while let Some(af) = src.next_analysis_frame().unwrap() {
+            match af {
+                AnalysisFrame::Frame(f) => {
+                    sparse_seen.push(Some((
+                        decode_index(&f, 0) as u64,
+                        decode_index(&f, 1) as u64,
+                    )));
+                }
+                AnalysisFrame::Skipped { .. } => sparse_seen.push(None),
+            }
+        }
+        assert_eq!(
+            sparse_seen.len() as u64,
+            expected_total,
+            "{label}: sparse len"
+        );
+        for (n, item) in sparse_seen.iter().enumerate() {
+            if n % 3 == 0 {
+                assert_eq!(*item, Some(expected[n]), "{label}: sparse due frame {n}");
+            } else {
+                assert!(item.is_none(), "{label}: sparse skipped frame {n}");
+            }
+        }
+
+        // 4. PacketRing with normal budget (1 MiB) AND tiny budget (256 B forcing yield-to-render),
+        //    with sparse analysis stride=3 (lands directly on GOP=6 keyframes at aligned=3,6,...).
+        for max_bytes in [1024 * 1024_usize, 256_usize] {
+            src.set_analysis_stride(3);
+            src.seek_exact(0).unwrap();
+            src.enable_packet_ring(max_bytes).unwrap();
+            let lookahead = 8_usize;
+            let mut analysis_out = Vec::new();
+            let mut render_out = Vec::new();
+            let mut analysis_eof = false;
+            while render_out.len() < expected.len() {
+                while !analysis_eof
+                    && analysis_out.len() < render_out.len() + lookahead
+                    && !src.packet_ring_budget_full()
+                {
+                    match src.next_analysis_frame().unwrap() {
+                        Some(AnalysisFrame::Frame(f)) => {
+                            analysis_out.push(Some((
+                                decode_index(&f, 0) as u64,
+                                decode_index(&f, 1) as u64,
+                            )));
+                        }
+                        Some(AnalysisFrame::Skipped { .. }) => analysis_out.push(None),
+                        None if src.packet_ring_budget_full() => break,
+                        None => analysis_eof = true,
+                    }
+                }
+                let Some(rf) = src.next_frame().unwrap() else {
+                    break;
+                };
+                render_out.push((decode_index(&rf, 0) as u64, decode_index(&rf, 1) as u64));
+            }
+            assert_eq!(
+                render_out, expected,
+                "{label}: packet_ring(max_bytes={max_bytes}) render mismatch"
+            );
+            assert_eq!(
+                analysis_out.len(),
+                expected.len(),
+                "{label}: packet_ring(max_bytes={max_bytes}) analysis len"
+            );
+            for (n, item) in analysis_out.iter().enumerate() {
+                if n % 3 == 0 {
+                    assert_eq!(
+                        *item,
+                        Some(expected[n]),
+                        "{label}: packet_ring(max_bytes={max_bytes}) analysis frame {n}"
+                    );
+                } else {
+                    assert!(item.is_none());
+                }
+            }
+            src.disable_packet_ring();
+        }
+    }
+}
+
+#[test]
+fn mixed_fps_rejects_indexed_vfr_while_matching_fps_vfr_remains_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfr30 = dir.path().join("vfr30.mp4");
+    let cfr60 = dir.path().join("cfr60.mp4");
+
+    // 30 fps indexed MP4 with a 2-frame timestamp gap after frame 10.
+    write_indexed(
+        &vfr30,
+        "libx264",
+        24,
+        12,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| if i < 10 { i as i64 } else { (i + 2) as i64 },
+        0,
+    );
+    write_indexed(
+        &cfr60,
+        "libx264",
+        48,
+        12,
+        0,
+        FAST_H264,
+        &[],
+        (1, 60),
+        (60, 1),
+        |i| i as i64,
+        0,
+    );
+
+    // Matching-FPS VFR continues to open (preserves intact VFR regression contract).
+    FileSource::open_host(
+        &[FileInput::single(&vfr30), FileInput::single(&vfr30)],
+        FrameSync::ZERO,
+        true,
+    )
+    .unwrap();
+
+    // Mixed-FPS rejects indexed VFR explicitly in either camera order.
+    for pair in [
+        [FileInput::single(&vfr30), FileInput::single(&cfr60)],
+        [FileInput::single(&cfr60), FileInput::single(&vfr30)],
+    ] {
+        assert!(matches!(
+            FileSource::open_host(&pair, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. })
+                if reason.contains("variable frame timing") && reason.contains("CFR")
+        ));
+    }
+}

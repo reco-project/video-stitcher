@@ -354,10 +354,17 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
     assert_eq!(stacked.info().fps_rational, None);
     assert!(stacked.next_frame().unwrap().is_some());
 
-    // An unknown first rate must not hide a later 60 vs 30 fps mismatch.
+    // Mixed-FPS multi-camera inputs with known CFR rates open at min(fps) in either camera order.
     for inputs in [
         vec![single.clone(), fast.clone()],
         vec![fast.clone(), single.clone()],
+    ] {
+        let src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert_eq!(src.info().fps_rational, Some((30, 1)));
+    }
+
+    // An unknown first rate must not hide a later 60 vs 30 fps mismatch within a chain or across cameras.
+    for inputs in [
         vec![unknown, fast, single.clone()],
         vec![chained(vec![
             unusable.clone(),
