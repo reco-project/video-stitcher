@@ -233,15 +233,6 @@ impl OpenedSource {
         }
     }
 
-    /// Per-camera probed frame rate for audio window origin conversion on multi-camera files.
-    #[cfg(feature = "ffmpeg")]
-    pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
-        match &self.inner {
-            OpenedSourceInner::Files(s) => s.camera_fps(camera),
-            _ => None,
-        }
-    }
-
     /// Tracker resolving per-stream lowercase video codec names after playback.
     ///
     /// For chained [`crate::FileSource`] inputs this reflects the segments

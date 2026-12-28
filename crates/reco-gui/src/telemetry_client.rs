@@ -143,7 +143,14 @@ impl TelemetryClient {
         );
     }
 
-    pub fn source_info(&self, width: u32, height: u32, fps: f64, decoder: &str, sync_offset: i64) {
+    pub fn source_info(
+        &self,
+        width: u32,
+        height: u32,
+        fps: f64,
+        decoder: &str,
+        sync_offset_us: i64,
+    ) {
         self.send(
             "source_info",
             Some(serde_json::json!({
@@ -151,7 +158,7 @@ impl TelemetryClient {
                 "height": height,
                 "fps": fps,
                 "decoder": decoder,
-                "sync_offset": sync_offset,
+                "sync_offset_us": sync_offset_us,
             })),
         );
     }

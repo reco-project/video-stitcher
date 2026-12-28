@@ -236,38 +236,24 @@ impl ResolvedWindow {
     }
 
     /// Frame-aligned [`ProcessingWindow`] for passthrough audio starting at
-    /// `start_frame` on `camera_fps`, with duration matching this window's frame
-    /// count on the output clock (`self.fps`).
-    pub fn audio_window_from_frame(
+    /// `start_secs`, with duration matching this window's frame count on the
+    /// output clock (`self.fps`).
+    pub fn audio_window_from_secs(
         &self,
-        start_frame: u64,
-        camera_fps: f64,
+        start_secs: f64,
     ) -> Result<ProcessingWindow, ProcessingWindowError> {
-        if !camera_fps.is_finite() || camera_fps <= 0.0 {
-            return Err(ProcessingWindowError::InvalidFps { fps: camera_fps });
+        if !start_secs.is_finite() || start_secs < 0.0 {
+            return Err(ProcessingWindowError::InvalidStart { start: start_secs });
         }
-        if start_frame > MAX_EXACT_FRAME_INDEX {
-            return Err(ProcessingWindowError::FrameOverflow { fps: camera_fps });
-        }
-        let start = start_frame as f64 / camera_fps;
-        if !start.is_finite() {
-            return Err(ProcessingWindowError::FrameOverflow { fps: camera_fps });
-        }
+        let start = if start_secs == 0.0 { 0.0 } else { start_secs };
         let end = match self.frame_count {
-            Some(count) if camera_fps == self.fps => {
-                let end_frame = start_frame
-                    .checked_add(count)
-                    .filter(|&f| f <= MAX_EXACT_FRAME_INDEX)
-                    .ok_or(ProcessingWindowError::FrameOverflow { fps: self.fps })?;
-                let end = end_frame as f64 / self.fps;
-                if !end.is_finite() {
-                    return Err(ProcessingWindowError::FrameOverflow { fps: self.fps });
-                }
-                Some(end)
-            }
             Some(count) => {
-                let end = start + count as f64 / self.fps;
-                if !end.is_finite() {
+                let end = if start == self.audio_start_secs() {
+                    self.audio_end_secs().expect("bounded window has end")
+                } else {
+                    start + count as f64 / self.fps
+                };
+                if !end.is_finite() || end <= start {
                     return Err(ProcessingWindowError::FrameOverflow { fps: self.fps });
                 }
                 Some(end)
@@ -352,34 +338,34 @@ mod tests {
                     .unwrap();
                 let v0 = r.start_frame() as f64 / fps;
                 assert_eq!(r.audio_start_secs(), v0);
-                let a = r.audio_window_from_frame(r.start_frame(), fps).unwrap();
+                let a = r.audio_window_from_secs(r.audio_start_secs()).unwrap();
                 assert_eq!(a.start(), v0);
                 assert_eq!(a.end(), r.audio_end_secs());
                 assert_eq!(
                     r.audio_duration_secs(),
                     r.frame_count().map(|c| c as f64 / fps)
                 );
-                // Sync skip shifts audio origin and end by exact frame periods.
-                let shifted = r
-                    .audio_window_from_frame(r.start_frame() + 17, fps)
-                    .unwrap();
-                assert_eq!(shifted.start(), (r.start_frame() + 17) as f64 / fps);
-                assert_eq!(
-                    shifted.end(),
-                    r.frame_count()
-                        .map(|c| (r.start_frame() + 17 + c) as f64 / fps)
-                );
+                // Sync skip shifts audio origin and end cleanly in seconds.
+                let shifted_start = v0 + 17.0 / fps;
+                let shifted = r.audio_window_from_secs(shifted_start).unwrap();
+                assert_eq!(shifted.start(), shifted_start);
+                if let Some(c) = r.frame_count() {
+                    assert!(
+                        (shifted.end().unwrap() - (shifted_start + c as f64 / fps)).abs() < 1e-12
+                    );
+                } else {
+                    assert_eq!(shifted.end(), None);
+                }
             }
         }
 
-        // Different camera_fps uses camera's clock for start and output clock for duration.
+        // Shifted audio start preserves output duration across rate/drift differences.
         let one_hr = ProcessingWindow::new(3600.0, Some(3610.0))
             .unwrap()
             .resolve(30.0)
             .unwrap();
-        let cam1_fps = 30_000.0 / 1001.0;
-        let cam1 = one_hr.audio_window_from_frame(107_892, cam1_fps).unwrap();
-        assert!((cam1.start() - 107_892.0 / cam1_fps).abs() < 1e-9);
+        let cam1 = one_hr.audio_window_from_secs(3600.05).unwrap();
+        assert!((cam1.start() - 3600.05).abs() < 1e-9);
         assert!((cam1.duration().unwrap() - 10.0).abs() < 1e-9);
 
         // Limits, estimates, and rejection cases.
@@ -421,13 +407,15 @@ mod tests {
             ProcessingWindow::from_start(1e20).unwrap().resolve(30.0),
             Err(ProcessingWindowError::FrameOverflow { .. })
         ));
+        for bad_start in [-0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                bounded.audio_window_from_secs(bad_start),
+                Err(ProcessingWindowError::InvalidStart { .. })
+            ));
+        }
         assert!(matches!(
-            bounded.audio_window_from_frame(u64::MAX, 30.0),
+            bounded.audio_window_from_secs(1e20),
             Err(ProcessingWindowError::FrameOverflow { .. })
-        ));
-        assert!(matches!(
-            bounded.audio_window_from_frame(0, 0.0),
-            Err(ProcessingWindowError::InvalidFps { .. })
         ));
     }
 
@@ -448,7 +436,7 @@ mod tests {
 
         let normal = ProcessingWindow::until(1.0).unwrap().resolve(30.0).unwrap();
         assert!(matches!(
-            normal.audio_window_from_frame(1, 1e-320),
+            normal.audio_window_from_secs(f64::MAX),
             Err(ProcessingWindowError::FrameOverflow { .. })
         ));
     }

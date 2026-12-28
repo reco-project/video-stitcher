@@ -1,3 +1,5 @@
+use reco_core::calibration::FrameSync;
+
 use super::*;
 
 #[test]
@@ -242,7 +244,7 @@ fn file_source_packet_ring_matches_single_cursor_across_segments_sync_and_bframe
     let r0 = make_clip("r0.mp4", crate::output::Codec::H264, 60, 12);
     let r1 = make_clip("r1.mp4", crate::output::Codec::HEVC, 140, 12);
 
-    let sync = FrameSync::new(2, 0.0).unwrap();
+    let sync = FrameSync::from_frames(2, (30, 1), 0.0).unwrap();
     let open_src = || {
         use reco_core::source::FrameSource as _;
         let mut src = crate::FileSource::open_host(
@@ -402,7 +404,7 @@ fn packet_ring_sparse_analysis_skips_gop_tails_and_matches_dense_oracle() {
         (&aligned_inputs, FrameSync::ZERO, 10usize, 0u64, 300u64), // unaligned skips GOP tails
         (
             &aligned_inputs,
-            FrameSync::new(2, 7500.0).unwrap(),
+            FrameSync::from_frames(2, (30, 1), 7500.0).unwrap(),
             15usize,
             0u64,
             215u64,
@@ -575,10 +577,10 @@ fn packet_ring_indexed_startup_rejects_intra_refresh_pts_shift_in_mono_and_stere
         75,
     );
 
-    // 2. Stereo at start=0 with sync_offset=+15 so only camera 1 triggers indexed startup.
+    // 2. Stereo at start=0 with sync_offset=+15 frames so only camera 1 triggers indexed startup.
     verify_case(
         &[FileInput::single(left.clone()), FileInput::single(right)],
-        FrameSync::new(15, 0.0).unwrap(),
+        FrameSync::from_frames(15, (30, 1), 0.0).unwrap(),
         0,
         5,
         75,

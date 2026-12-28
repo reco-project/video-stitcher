@@ -23,9 +23,12 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP
+from fractions import Fraction
 from pathlib import Path
 
 # OpenCV's FFmpeg backend gives up after a fixed number of packet reads
@@ -51,32 +54,69 @@ DEFAULT_COLOR = (200, 200, 200)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
+MAX_SYNC_OFFSET_US = 3_600_000_000
+MAX_SYNC_DRIFT_PPM = 10_000.0
+
+
 def load_calibration(cal_path):
-    """Load field corners, sync_offset, and sync_drift_ppm from a calibration JSON."""
+    """Load field corners, sync_offset_us, and sync_drift_ppm from a Schema v4 calibration JSON."""
     if not cal_path:
         return None, None, 0, 0.0
-    try:
-        with open(cal_path) as f:
-            cal = json.load(f)
-        corners = (cal.get("field_corners") or {}).get("corners", [])
-        left, right = ([p["position"] for p in corners if p["camera"] == camera] or None for camera in (0, 1))
-        sync_offset = int(cal.get("sync_offset", 0))
-        sync_drift_ppm = float(cal.get("sync_drift_ppm", 0.0))
-        return left, right, sync_offset, sync_drift_ppm
-    except (json.JSONDecodeError, FileNotFoundError, KeyError, TypeError, ValueError):
-        return None, None, 0, 0.0
+    with open(cal_path) as f:
+        cal = json.load(f)
+    schema_version = cal.get("schema_version")
+    if (
+        schema_version is not None and (type(schema_version) is not int or schema_version != 4)
+    ) or "sync_offset" in cal:
+        raise ValueError(
+            f"unsupported calibration schema_version={schema_version} in {cal_path}; "
+            "expected Schema v4 with sync_offset_us"
+        )
+    sync_offset_us = cal.get("sync_offset_us", 0)
+    if type(sync_offset_us) is not int or abs(sync_offset_us) > MAX_SYNC_OFFSET_US:
+        raise ValueError(f"invalid sync_offset_us={sync_offset_us!r}")
+    raw_drift = cal.get("sync_drift_ppm", 0.0)
+    if (
+        type(raw_drift) not in (int, float)
+        or not math.isfinite(raw_drift)
+        or abs(raw_drift) > MAX_SYNC_DRIFT_PPM
+    ):
+        raise ValueError(f"invalid sync_drift_ppm={raw_drift!r}")
+    corners = (cal.get("field_corners") or {}).get("corners", [])
+    left, right = (
+        [p["position"] for p in corners if p["camera"] == camera] or None
+        for camera in (0, 1)
+    )
+    return left, right, sync_offset_us, float(raw_drift)
 
 
-def right_camera_frame(aligned_frame, sync_offset, sync_drift_ppm):
-    """Mirror reco_core::calibration::FrameSync::camera_frame(2, 1, aligned_frame)."""
-    right_start = sync_offset if sync_offset > 0 else 0
-    if sync_drift_ppm == 0.0 or aligned_frame == 0:
-        slip = 0
-    else:
-        rate_scaled = round(abs(sync_drift_ppm) * 1_000_000_000.0)
-        mag = (aligned_frame * rate_scaled + 500_000_000_000_000) // 1_000_000_000_000_000
-        slip = -mag if sync_drift_ppm < 0.0 else mag
-    return right_start + aligned_frame + slip
+def _round_half(value, half_up):
+    q, r = divmod(value.numerator, value.denominator)
+    twice = r * 2
+    if twice > value.denominator or (twice == value.denominator and half_up):
+        return q + 1
+    return q
+
+
+def camera_frame(aligned_frame, camera, sync_offset_us, sync_drift_ppm, fps_l, fps_r):
+    """Mirror reco_core::calibration::PairingSchedule::camera_frame(camera, aligned_frame)."""
+    rate_l = Fraction(fps_l).limit_denominator(10_000_000)
+    rate_r = Fraction(fps_r).limit_denominator(10_000_000) if fps_r else rate_l
+    out_rate = min(rate_l, rate_r)
+    t = Fraction(aligned_frame, 1) / out_rate
+    if camera == 0:
+        start_s = Fraction(-sync_offset_us, 1_000_000) if sync_offset_us < 0 else Fraction(0)
+        return _round_half((start_s + t) * rate_l, half_up=True)
+    start_s = Fraction(sync_offset_us, 1_000_000) if sync_offset_us > 0 else Fraction(0)
+    # Match Rust `(drift_ppm.abs() * 1e9).round()` (exact IEEE-754 ties away from zero).
+    drift_scaled = int(
+        Decimal(abs(sync_drift_ppm) * 1_000_000_000.0).to_integral_value(rounding=ROUND_HALF_UP)
+    )
+    drift = Fraction(
+        -drift_scaled if sync_drift_ppm < 0.0 else drift_scaled,
+        1_000_000_000_000_000,
+    )
+    return _round_half((start_s + t * (1 + drift)) * rate_r, half_up=drift >= 0)
 
 
 def draw_roi(img, roi_points, h, w):
@@ -355,11 +395,15 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
                 cal_path, hstack):
     """Export an annotated video (vstack by default, hstack with --hstack)."""
     frames, total = load_events(events_path)
-    roi_left, roi_right, sync_offset, sync_drift_ppm = load_calibration(cal_path)
+    try:
+        roi_left, roi_right, sync_offset_us, sync_drift_ppm = load_calibration(cal_path)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"Error loading calibration: {exc}", file=sys.stderr)
+        return 1
     if roi_left is not None:
         print(f"ROI: left={len(roi_left)} pts, right={len(roi_right) if roi_right is not None else 0} pts")
-    if sync_offset != 0 or sync_drift_ppm != 0.0:
-        print(f"Sync: offset={sync_offset} frames, drift={sync_drift_ppm:+.2f} ppm")
+    if sync_offset_us != 0 or sync_drift_ppm != 0.0:
+        print(f"Sync: offset={sync_offset_us / 1000.0:+.3f} ms, drift={sync_drift_ppm:+.2f} ppm")
 
     cap_l = cv2.VideoCapture(str(left_path))
     if not cap_l.isOpened():
@@ -373,14 +417,17 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
             print(f"Warning: cannot open {right_path}, single camera mode", file=sys.stderr)
             cap_r = None
 
+    fps_l = cap_l.get(cv2.CAP_PROP_FPS) or 30.0
+    fps_r = (cap_r.get(cv2.CAP_PROP_FPS) or fps_l) if cap_r else None
+    fps = min(fps_l, fps_r) if fps_r else fps_l
+
     # Apply sync offset: skip frames on the appropriate camera
-    right_start = sync_offset if sync_offset > 0 else 0
+    left_start = camera_frame(0, 0, sync_offset_us, sync_drift_ppm, fps_l, fps_r)
+    right_start = camera_frame(0, 1, sync_offset_us, sync_drift_ppm, fps_l, fps_r) if cap_r else 0
     if right_start > 0 and cap_r:
         cap_r.set(cv2.CAP_PROP_POS_FRAMES, right_start)
-    elif sync_offset < 0:
-        cap_l.set(cv2.CAP_PROP_POS_FRAMES, abs(sync_offset))
-
-    fps = cap_l.get(cv2.CAP_PROP_FPS) or 30.0
+    if left_start > 0:
+        cap_l.set(cv2.CAP_PROP_POS_FRAMES, left_start)
     src_w = int(cap_l.get(cv2.CAP_PROP_FRAME_WIDTH))
     src_h = int(cap_l.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if hstack:
@@ -404,19 +451,31 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
     print(f"Output: {output_path} ({out_w}x{out_h})")
 
     frame_idx = 0
+    left_pos = None
+    next_left_raw = left_start
+    last_raw_l = None
     right_pos = None
     next_right_raw = right_start
     last_raw_r = None
     last_detections = []
     limit = max_frames if max_frames else total + 1
     while frame_idx <= min(total, limit - 1):
-        ret_l, raw_l = cap_l.read()
-        if not ret_l:
+        want_l = camera_frame(frame_idx, 0, sync_offset_us, sync_drift_ppm, fps_l, fps_r)
+        while left_pos is None or left_pos < want_l:
+            ret_l, frame_l = cap_l.read()
+            if not ret_l:
+                last_raw_l = None
+                break
+            last_raw_l = frame_l
+            left_pos = next_left_raw
+            next_left_raw += 1
+        if last_raw_l is None:
             break
+        raw_l = last_raw_l
 
         raw_r = None
         if cap_r:
-            want_r = right_camera_frame(frame_idx, sync_offset, sync_drift_ppm)
+            want_r = camera_frame(frame_idx, 1, sync_offset_us, sync_drift_ppm, fps_l, fps_r)
             while right_pos is None or right_pos < want_r:
                 ret_r, frame_r = cap_r.read()
                 if not ret_r:
@@ -449,7 +508,11 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
 def browse_mode(events_path, left_path, right_path, cal_path, hstack):
     """Interactive frame-by-frame browser."""
     frames, total = load_events(events_path)
-    roi_left, roi_right, sync_offset, sync_drift_ppm = load_calibration(cal_path)
+    try:
+        roi_left, roi_right, sync_offset_us, sync_drift_ppm = load_calibration(cal_path)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"Error loading calibration: {exc}", file=sys.stderr)
+        return 1
 
     cap_l = cv2.VideoCapture(str(left_path))
     if not cap_l.isOpened():
@@ -462,7 +525,9 @@ def browse_mode(events_path, left_path, right_path, cal_path, hstack):
         if not cap_r.isOpened():
             cap_r = None
 
-    fps = cap_l.get(cv2.CAP_PROP_FPS) or 30.0
+    fps_l = cap_l.get(cv2.CAP_PROP_FPS) or 30.0
+    fps_r = (cap_r.get(cv2.CAP_PROP_FPS) or fps_l) if cap_r else None
+    fps = min(fps_l, fps_r) if fps_r else fps_l
     src_w = int(cap_l.get(cv2.CAP_PROP_FRAME_WIDTH))
     src_h = int(cap_l.get(cv2.CAP_PROP_FRAME_HEIGHT))
     panel_w = 960 if hstack else 1920
@@ -485,12 +550,12 @@ def browse_mode(events_path, left_path, right_path, cal_path, hstack):
     needs_redraw = True
     last_det = []
 
-    # Compute per-camera frame offsets
-    left_offset = abs(sync_offset) if sync_offset < 0 else 0
-
     def seek_and_draw(idx, last_detections):
         idx = max(0, min(idx, total))
-        cap_l.set(cv2.CAP_PROP_POS_FRAMES, idx + left_offset)
+        cap_l.set(
+            cv2.CAP_PROP_POS_FRAMES,
+            camera_frame(idx, 0, sync_offset_us, sync_drift_ppm, fps_l, fps_r),
+        )
         ret_l, raw_l = cap_l.read()
         if not ret_l:
             return None, idx, last_detections
@@ -499,7 +564,7 @@ def browse_mode(events_path, left_path, right_path, cal_path, hstack):
         if cap_r:
             cap_r.set(
                 cv2.CAP_PROP_POS_FRAMES,
-                right_camera_frame(idx, sync_offset, sync_drift_ppm),
+                camera_frame(idx, 1, sync_offset_us, sync_drift_ppm, fps_l, fps_r),
             )
             ret_r, raw_r = cap_r.read()
             if not ret_r:

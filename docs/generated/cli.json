@@ -534,12 +534,12 @@
           "possible_values": []
         },
         {
-          "id": "sync_offset",
+          "id": "sync_offset_ms",
           "short": null,
-          "long": "--sync-offset",
+          "long": "--sync-offset-ms",
           "positional": false,
           "required": false,
-          "help": "Frame offset for temporal sync between cameras. Positive: skip N right frames (right started first). Negative: skip N left frames (left started first)",
+          "help": "Temporal offset in milliseconds for syncing cameras. Positive: skip right leading media (right started first). Negative: skip left leading media (left started first)",
           "defaults": [],
           "possible_values": []
         },
@@ -806,12 +806,12 @@
           "possible_values": []
         },
         {
-          "id": "sync_offset",
+          "id": "sync_offset_ms",
           "short": null,
-          "long": "--sync-offset",
+          "long": "--sync-offset-ms",
           "positional": false,
           "required": false,
-          "help": "Frame offset to sync left/right videos. Positive: skip N right frames (right started first). Negative: skip N left frames (left started first)",
+          "help": "Temporal offset in milliseconds to sync left/right videos. Positive: skip right leading media (right started first). Negative: skip left leading media (left started first)",
           "defaults": [],
           "possible_values": []
         },
@@ -920,12 +920,12 @@
           "possible_values": []
         },
         {
-          "id": "sync_offset",
+          "id": "sync_offset_ms",
           "short": null,
-          "long": "--sync-offset",
+          "long": "--sync-offset-ms",
           "positional": false,
           "required": false,
-          "help": "Frame offset for temporal sync between cameras. Right frame index minus left frame index for the same event. Omit to measure timing automatically. Use 0 for synchronized videos",
+          "help": "Temporal offset in milliseconds for syncing cameras. Positive: right started earlier (skip right leading media). Negative: left started earlier (skip left leading media). Omit to measure timing automatically. Use 0 for synchronized videos",
           "defaults": [],
           "possible_values": []
         },

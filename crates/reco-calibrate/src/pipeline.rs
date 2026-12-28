@@ -26,11 +26,17 @@ const MAX_IMU_ROLL_DEG: f64 = 60.0;
 /// Diagnostic threshold for logging IMU vs. field-corner framing disagreement.
 #[cfg(any(feature = "io", test))]
 const MAX_IMU_FIELD_DISAGREEMENT_DEG: f64 = 10.0;
-/// Maximum allowed relative frame-rate difference between left and right cameras
-/// (1 ppm: matches `reco_io::ffmpeg::calibration_io`'s per-segment tolerance so equivalent
-/// container rational representations such as `60000/1001` MP4 vs `19001/317` MKV calibrate
-/// regardless of chapter order, while rejecting genuinely different or drifting rates).
-const MAX_CAMERA_FPS_REL_DIFF: f64 = 1e-6;
+/// Exact rational check that two positive frame rates differ by at most 1 ppm
+/// (`|a - b| / max(a, b) <= 1 / 1_000_000`), matching `reco_io::ffmpeg::calibration_io`.
+fn rates_within_1ppm(a: (u32, u32), b: (u32, u32)) -> bool {
+    if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
+        return false;
+    }
+    let lhs = u128::from(a.0) * u128::from(b.1);
+    let rhs = u128::from(b.0) * u128::from(a.1);
+    let (lo, hi) = if lhs <= rhs { (lhs, rhs) } else { (rhs, lhs) };
+    (hi - lo) * 1_000_000 <= hi
+}
 
 /// Shortest angular difference in degrees between two angles in radians.
 #[cfg(any(feature = "io", test))]
@@ -217,6 +223,8 @@ pub(crate) struct VideoInfo {
     pub(crate) segments: Vec<reco_io::ffmpeg::calibration_io::SegmentProbe>,
     /// Frames per second.
     pub(crate) fps: f64,
+    /// Exact rational frame rate `(num, den)`.
+    pub(crate) fps_rational: (u32, u32),
     /// Total frame count across all segments.
     pub(crate) total_frames: u64,
 }
@@ -227,6 +235,7 @@ impl VideoInfo {
         Self {
             segments: probe.segments.clone(),
             fps: probe.fps,
+            fps_rational: probe.fps_rational,
             total_frames: probe.total_frames,
         }
     }
@@ -254,7 +263,7 @@ pub(crate) struct CalibrationPipeline {
     left_params: Option<Lens>,
     #[cfg(feature = "io")]
     right_params: Option<Lens>,
-    sync_offset_frames: Option<i64>,
+    sync_offset_us: Option<i64>,
     sync_drift_ppm: f64,
     /// Initial telemetry state retained only when both cameras expose native hardware gyro,
     /// so audio-absent runs can expand monotonically to a 30s gyro window on segment 0 lazily
@@ -288,7 +297,7 @@ impl CalibrationPipeline {
             || left_fps <= 0.0
             || !right_fps.is_finite()
             || right_fps <= 0.0
-            || (left_fps - right_fps).abs() > left_fps.max(right_fps) * MAX_CAMERA_FPS_REL_DIFF
+            || !rates_within_1ppm(left_info.fps_rational, right_info.fps_rational)
         {
             return Err(CalibrateError::InvalidConfig(
                 "frame-index synchronization requires matching frame rates".into(),
@@ -302,7 +311,7 @@ impl CalibrationPipeline {
             left_params: None,
             #[cfg(feature = "io")]
             right_params: None,
-            sync_offset_frames: None,
+            sync_offset_us: None,
             sync_drift_ppm: 0.0,
             #[cfg(feature = "io")]
             gyro_fallback: None,
@@ -336,9 +345,9 @@ impl CalibrationPipeline {
         self.framing_override = framing_override;
     }
 
-    /// Set sync offset manually (in frames), clearing any measured clock drift.
-    pub(crate) fn set_sync_offset(&mut self, frames: i64) {
-        self.sync_offset_frames = Some(frames);
+    /// Set sync offset manually (in microseconds), clearing any measured clock drift.
+    pub(crate) fn set_sync_offset_us(&mut self, offset_us: i64) {
+        self.sync_offset_us = Some(offset_us);
         self.sync_drift_ppm = 0.0;
         #[cfg(feature = "io")]
         {
@@ -346,10 +355,10 @@ impl CalibrationPipeline {
         }
     }
 
-    /// Current sync offset in frames.
+    /// Current sync offset in microseconds.
     #[cfg(feature = "io")]
-    pub(crate) fn sync_offset(&self) -> Option<i64> {
-        self.sync_offset_frames
+    pub(crate) fn sync_offset_us(&self) -> Option<i64> {
+        self.sync_offset_us
     }
 
     /// Current measured relative clock drift in parts per million.
@@ -383,7 +392,7 @@ impl CalibrationPipeline {
     }
 
     /// Extract per-camera IMU gravity vectors and optional native-gyro sync fallback.
-    /// Always decoupled from `--sync-offset` so manual-offset runs still receive gravity leveling.
+    /// Always decoupled from `--sync-offset-ms` so manual-offset runs still receive gravity leveling.
     #[cfg(feature = "io")]
     pub(crate) fn extract_imu(
         &mut self,
@@ -631,25 +640,30 @@ impl CalibrationPipeline {
             return None;
         }
         let off = telemetry::estimate_sync_offset(&lt, &rt)?;
-        let frames = (-off * self.left_info.fps).round() as i64;
-        log::info!("IMU native gyro sync fallback: {off:.3}s = {frames} frames");
-        self.sync_offset_frames = Some(frames);
+        let offset_us = (-off * 1_000_000.0).round() as i64;
+        let sync = reco_core::calibration::FrameSync::with_offset_us(offset_us).ok()?;
+        log::info!(
+            "IMU native gyro sync fallback: {off:.3}s -> {:+.3} ms",
+            sync.offset_ms()
+        );
+        self.sync_offset_us = Some(sync.offset_us());
         self.sync_drift_ppm = 0.0;
-        Some(frames)
+        Some(sync.offset_us())
     }
 
     /// Record a multi-probe audio clock-sync estimate.
     #[cfg(any(feature = "io", test))]
     pub(crate) fn apply_audio_sync(&mut self, est: ClockSyncEstimate) -> i64 {
-        let frames = est.offset_frames_rounded(self.left_info.fps);
+        let offset_us = est.aligned_offset_us();
         let drift_ppm = if est.drift_ppm == 0.0 {
             0.0
         } else {
             est.drift_ppm
         };
         log::info!(
-            "audio sync: offset_0={:.4}s ({frames} frames at overlap start), drift={:+.2} ppm, confidence={:.1}σ",
+            "audio sync: offset_0={:.4}s ({:+.3} ms at overlap start), drift={:+.2} ppm, confidence={:.1}σ",
             est.offset_0_secs,
+            offset_us as f64 / 1000.0,
             drift_ppm,
             est.confidence,
         );
@@ -660,28 +674,36 @@ impl CalibrationPipeline {
                 drift_ppm.abs() * 1e-6 * 3600.0 * self.left_info.fps
             );
         }
-        self.sync_offset_frames = Some(frames);
+        self.sync_offset_us = Some(offset_us);
         self.sync_drift_ppm = drift_ppm;
         #[cfg(feature = "io")]
         {
             self.gyro_fallback = None;
         }
-        frames
+        offset_us
     }
 
     /// Compute frame indices for both cameras with sync offset and clock-drift slip applied.
     pub(crate) fn frame_indices(&self) -> (Vec<u64>, Vec<u64>) {
-        let Some(frames) = self.sync_offset_frames else {
+        let Some(offset_us) = self.sync_offset_us else {
             return (vec![], vec![]);
         };
-        let Ok(sync) = reco_core::calibration::FrameSync::new(frames, self.sync_drift_ppm) else {
+        let Ok(sync) = reco_core::calibration::FrameSync::new(offset_us, self.sync_drift_ppm)
+        else {
             return (vec![], vec![]);
         };
-        let total =
-            sync.aligned_frame_count(self.left_info.total_frames, self.right_info.total_frames);
+        let Ok(schedule) = reco_core::calibration::PairingSchedule::new(
+            &[self.left_info.fps_rational, self.right_info.fps_rational],
+            sync,
+        ) else {
+            return (vec![], vec![]);
+        };
+        let total = schedule
+            .aligned_frame_count(&[self.left_info.total_frames, self.right_info.total_frames]);
+        let output_fps = schedule.output_fps().unwrap_or(self.left_info.fps);
         let base_indices = sampling::select_frame_indices(
             total,
-            self.left_info.fps,
+            output_fps,
             self.config.num_frames,
             self.config.skip_start_secs,
             self.config.skip_end_secs,
@@ -690,8 +712,8 @@ impl CalibrationPipeline {
         base_indices
             .into_iter()
             .filter_map(|index| {
-                let left = sync.camera_frame(2, 0, index)?;
-                let right = sync.camera_frame(2, 1, index)?;
+                let left = schedule.camera_frame(0, index)?;
+                let right = schedule.camera_frame(1, index)?;
                 Some((left, right))
             })
             .unzip()
@@ -707,7 +729,7 @@ impl CalibrationPipeline {
     ) -> Result<CalibrationResult, CalibrateError> {
         self.config.validate()?;
 
-        let offset = self.sync_offset_frames.ok_or_else(|| {
+        let offset_us = self.sync_offset_us.ok_or_else(|| {
             CalibrateError::InvalidConfig("video sync offset is unresolved".into())
         })?;
         let mut result = crate::direct::calibrate_with_progress(
@@ -747,7 +769,7 @@ impl CalibrationPipeline {
         } else {
             self.framing_override.apply(&mut result.calibration.framing);
         }
-        result.calibration.sync_offset = offset;
+        result.calibration.sync_offset_us = offset_us;
         result.calibration.sync_drift_ppm = self.sync_drift_ppm;
         result
             .calibration
@@ -761,7 +783,11 @@ impl CalibrationPipeline {
 mod tests {
     use super::*;
 
-    fn sampled_indices(left_count: u64, right_count: u64, offset: i64) -> (Vec<u64>, Vec<u64>) {
+    fn sampled_indices(
+        left_count: u64,
+        right_count: u64,
+        offset_frames: i64,
+    ) -> (Vec<u64>, Vec<u64>) {
         let info = |total_frames| VideoInfo {
             #[cfg(feature = "io")]
             segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
@@ -772,6 +798,7 @@ mod tests {
                 duration_secs: total_frames as f64 / 30.0,
             }],
             fps: 30.0,
+            fps_rational: (30, 1),
             total_frames,
         };
         let mut pipeline = CalibrationPipeline::new(
@@ -780,7 +807,9 @@ mod tests {
             CalibrationConfig::default(),
         )
         .unwrap();
-        pipeline.set_sync_offset(offset);
+        let offset_us = reco_core::calibration::FrameSync::from_frames(offset_frames, (30, 1), 0.0)
+            .map_or(offset_frames, |s| s.offset_us());
+        pipeline.set_sync_offset_us(offset_us);
         pipeline.frame_indices()
     }
 
@@ -859,6 +888,7 @@ mod tests {
                 duration_secs: total_frames as f64 / 30.0,
             }],
             fps: 30.0,
+            fps_rational: (30, 1),
             total_frames,
         };
         let mut pipeline = CalibrationPipeline::new(
@@ -876,21 +906,23 @@ mod tests {
             drift_ppm: -37.7,
             confidence: 35.0,
         };
-        let frames = pipeline.apply_audio_sync(est);
-        assert_eq!(frames, 15);
+        let offset_us = pipeline.apply_audio_sync(est);
+        assert_eq!(offset_us, 500_000);
         assert!((pipeline.sync_drift_ppm + 37.7).abs() < 1e-12);
 
-        let sync = reco_core::calibration::FrameSync::new(frames, est.drift_ppm).unwrap();
+        let sync = reco_core::calibration::FrameSync::new(offset_us, est.drift_ppm).unwrap();
+        let schedule =
+            reco_core::calibration::PairingSchedule::new(&[(30, 1), (30, 1)], sync).unwrap();
         let (left, right) = pipeline.frame_indices();
         assert_eq!(left.len(), 4);
         assert_eq!(right.len(), 4);
-        // Every sampled pair must match FrameSync's drift-slipped right frame, and later
+        // Every sampled pair must match PairingSchedule's drift-slipped right frame, and later
         // confirmation frames slip further from the initial +15 offset.
         for (&l, &r) in left.iter().zip(&right) {
             assert_eq!(
-                r as i64 - l as i64,
-                15 + sync.slip_at(l),
-                "calibration pair at l={l} must match drift-compensated FrameSync"
+                r,
+                schedule.camera_frame(1, l).unwrap(),
+                "calibration pair at l={l} must match drift-compensated PairingSchedule"
             );
         }
         assert!(
@@ -899,7 +931,10 @@ mod tests {
         );
 
         // Manual offset override clears measured drift.
-        pipeline.set_sync_offset(7);
+        let manual_us = reco_core::calibration::FrameSync::from_frames(7, (30, 1), 0.0)
+            .unwrap()
+            .offset_us();
+        pipeline.set_sync_offset_us(manual_us);
         assert_eq!(pipeline.sync_drift_ppm, 0.0);
         let (left, right) = pipeline.frame_indices();
         for (l, r) in left.into_iter().zip(right) {
@@ -1044,6 +1079,7 @@ mod tests {
                 },
             ],
             fps: 30.0,
+            fps_rational: (30, 1),
             total_frames: 36_000,
         };
         let mut pipeline = CalibrationPipeline::new(
@@ -1071,7 +1107,7 @@ mod tests {
 
     #[test]
     fn pipeline_fps_tolerance_accepts_container_quantized_equivalents_and_rejects_drift() {
-        let info = |fps: f64| VideoInfo {
+        let info = |fps: f64, fps_rational: (u32, u32)| VideoInfo {
             #[cfg(feature = "io")]
             segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
                 path: "unused.mp4".into(),
@@ -1081,39 +1117,45 @@ mod tests {
                 duration_secs: 120.0 / fps,
             }],
             fps,
+            fps_rational,
             total_frames: 120,
         };
+        let from_rat = |r: (u32, u32)| info(f64::from(r.0) / f64::from(r.1), r);
 
-        // Equivalent 60000/1001 MP4 vs 19001/317 MKV (~0.05 ppm) succeed in both orders.
-        let mp4_ntsc = 60_000.0 / 1001.0;
-        let mkv_ntsc = 19_001.0 / 317.0;
-        assert_ne!(mp4_ntsc, mkv_ntsc);
-        assert!(
-            CalibrationPipeline::new(info(mp4_ntsc), info(mkv_ntsc), CalibrationConfig::default())
-                .is_ok()
-        );
-        assert!(
-            CalibrationPipeline::new(info(mkv_ntsc), info(mp4_ntsc), CalibrationConfig::default())
-                .is_ok()
-        );
+        // Equivalent 60000/1001 MP4 vs 19001/317 MKV (~0.05 ppm) and exact 1.0 ppm
+        // 30000/1001 vs 2997/100 succeed in both orders.
+        for (a, b) in [
+            ((60_000, 1001), (19_001, 317)),
+            ((30_000, 1001), (2997, 100)),
+        ] {
+            assert!(
+                CalibrationPipeline::new(from_rat(a), from_rat(b), CalibrationConfig::default())
+                    .is_ok()
+            );
+            assert!(
+                CalibrationPipeline::new(from_rat(b), from_rat(a), CalibrationConfig::default())
+                    .is_ok()
+            );
+        }
 
         // Drifting, mismatched, or non-positive/non-finite frame rates are rejected.
         for (l, r) in [
-            (30.0, 30.002),
-            (30.002, 30.0),
-            (30.0, 30_000.0 / 1001.0),
-            (60.0, 30.0),
-            (0.0, 0.0),
-            (-30.0, -30.0),
-            (f64::NAN, 30.0),
-            (30.0, f64::INFINITY),
+            (from_rat((30, 1)), from_rat((15_001, 500))),
+            (from_rat((15_001, 500)), from_rat((30, 1))),
+            (from_rat((30, 1)), from_rat((30_000, 1001))),
+            (from_rat((60, 1)), from_rat((30, 1))),
+            (info(0.0, (0, 1)), info(0.0, (0, 1))),
+            (info(-30.0, (30, 1)), info(-30.0, (30, 1))),
+            (info(f64::NAN, (30, 1)), from_rat((30, 1))),
+            (from_rat((30, 1)), info(f64::INFINITY, (30, 1))),
         ] {
+            let (lf, rf) = (l.fps, r.fps);
             assert!(
                 matches!(
-                    CalibrationPipeline::new(info(l), info(r), CalibrationConfig::default()),
+                    CalibrationPipeline::new(l, r, CalibrationConfig::default()),
                     Err(CalibrateError::InvalidConfig(_))
                 ),
-                "expected InvalidConfig for ({l}, {r})"
+                "expected InvalidConfig for ({lf}, {rf})"
             );
         }
     }

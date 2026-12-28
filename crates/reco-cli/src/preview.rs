@@ -96,7 +96,7 @@ pub(crate) struct PreviewConfig<'a> {
     pub(crate) calibration_path: &'a str,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) sync_offset: Option<i64>,
+    pub(crate) sync_offset_us: Option<i64>,
     /// Overrides the calibration's saved seam blend when set.
     pub(crate) blend_width: Option<f32>,
     pub(crate) rig_tilt_degrees: f32,
@@ -115,7 +115,7 @@ pub(crate) fn run_preview(
         calibration_path,
         width,
         height,
-        sync_offset,
+        sync_offset_us,
         blend_width,
         rig_tilt_degrees,
         color_preset,
@@ -126,7 +126,7 @@ pub(crate) fn run_preview(
         "Preview dimensions must be positive"
     );
 
-    // Load calibration first so we can use its sync_offset and rig_tilt
+    // Load calibration first so we can use its sync_offset_us and rig_tilt
     let mut cal = reco_core::calibration::Calibration::from_file(Path::new(calibration_path))?;
     // Blend lives on the calibration document; --blend is an explicit
     // override, otherwise the saved value is used (and hotkey edits
@@ -142,9 +142,9 @@ pub(crate) fn run_preview(
         expected_inputs,
         inputs.len()
     );
-    if input_layout.is_some() && sync_offset.is_some() {
+    if input_layout.is_some() && sync_offset_us.is_some() {
         anyhow::bail!(
-            "--input-layout cannot be combined with --sync-offset (packed frames are already synchronized)"
+            "--input-layout cannot be combined with --sync-offset-ms (packed frames are already synchronized)"
         );
     }
     if let Some(b) = blend_width {
@@ -166,9 +166,12 @@ pub(crate) fn run_preview(
     // Use calibration's sync offset unless the user explicitly overrode it, while preserving
     // any calibrated inter-camera clock drift compensation.
     let effective_sync = reco_core::calibration::FrameSync::new(
-        sync_offset.unwrap_or(cal.sync_offset),
+        sync_offset_us.unwrap_or(cal.sync_offset_us),
         cal.sync_drift_ppm,
     )?;
+    if sync_offset_us.is_some() {
+        cal.sync_offset_us = effective_sync.offset_us();
+    }
     // Use calibration's rig tilt unless the user explicitly overrode it.
     // User provides degrees, calibration stores radians.
     let rig_tilt_degrees = if rig_tilt_degrees.abs() > 1e-6 {

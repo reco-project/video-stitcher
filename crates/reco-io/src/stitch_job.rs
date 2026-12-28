@@ -364,8 +364,8 @@ pub struct StitchConfig {
     pub window: ProcessingWindow,
     /// Optional hard cap on output frame count (applied after `window`).
     pub max_frames: Option<u64>,
-    /// Override stereo temporal sync offset in frames (`None` = calibration value).
-    pub sync_offset: Option<i64>,
+    /// Override stereo temporal sync offset in microseconds (`None` = calibration value).
+    pub sync_offset_us: Option<i64>,
     /// Override calibration Voronoi seam blend half-width (radians, `0.0..=0.5`).
     pub blend_width: Option<f32>,
     /// Override calibration 2-camera seam bias (radians, `-0.5..=0.5`).
@@ -761,10 +761,6 @@ pub(crate) fn run_stitch_job_with_low_latency(
     let live_audio = opened.audio();
     let live_audio_handle = live_audio.clone();
     let is_live_source = opened.is_live();
-    let audio_camera_fps = match audio_mode {
-        AudioMode::CopyFrom(c) => opened.camera_fps(c).unwrap_or(fps),
-        AudioMode::External(_) | AudioMode::Disabled => fps,
-    };
     let file_source = opened.is_seekable();
     let stream_codecs_tracker = opened.stream_codecs_tracker();
     source = opened.into_frame_source();
@@ -788,11 +784,11 @@ pub(crate) fn run_stitch_job_with_low_latency(
                 .map_err(|e| StitchError::Other(e.to_string()))?;
         }
 
-        let audio_start_frame = match audio_mode {
-            AudioMode::CopyFrom(c) if supports_frame_sync => effective_sync
-                .camera_frame(2, c, start_frame)
-                .ok_or(ProcessingWindowError::FrameOverflow { fps })?,
-            _ => start_frame,
+        let audio_start_secs = match audio_mode {
+            AudioMode::CopyFrom(c) if supports_frame_sync => {
+                effective_sync.camera_time_secs(2, c, resolved_window.audio_start_secs())
+            }
+            _ => resolved_window.audio_start_secs(),
         };
         if supports_frame_sync
             && matches!(audio_mode, AudioMode::CopyFrom(1))
@@ -803,9 +799,9 @@ pub(crate) fn run_stitch_job_with_low_latency(
                 effective_sync.drift_ppm()
             );
         }
-        let audio_window =
-            resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
-        let commentary_window = resolved_window.audio_window_from_frame(start_frame, fps)?;
+        let audio_window = resolved_window.audio_window_from_secs(audio_start_secs)?;
+        let commentary_window =
+            resolved_window.audio_window_from_secs(resolved_window.audio_start_secs())?;
         let audio_is_co_clocked = !is_live_source || !matches!(audio_mode, AudioMode::External(_));
         let commentary_is_co_clocked = !is_live_source;
 
@@ -1334,7 +1330,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
             return Err(zero_frame_error(
                 start_frame,
                 config.window.start(),
-                effective_sync.offset(),
+                effective_sync.offset_us(),
             ));
         }
     } else {
@@ -1545,7 +1541,7 @@ fn load_and_validate_calibration(
             *cal
         }
     };
-    input.validate_options(config.window, config.sync_offset, audio_mode)?;
+    input.validate_options(config.window, config.sync_offset_us, audio_mode)?;
 
     let supports_sync = input.supports_frame_sync();
     let spec_sync = input.spec_sync();
@@ -1556,18 +1552,9 @@ fn load_and_validate_calibration(
                 .frame_sync()
                 .map_err(|e| StitchError::Calibration(e.to_string()))?,
         };
-        const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
-        match config.sync_offset {
-            Some(offset) => {
-                if !(-MAX_SYNC_OFFSET_FRAMES..=MAX_SYNC_OFFSET_FRAMES).contains(&offset) {
-                    return Err(StitchError::Calibration(format!(
-                        "sync_offset must be in [{}, {}] frames, got {offset}",
-                        -MAX_SYNC_OFFSET_FRAMES, MAX_SYNC_OFFSET_FRAMES
-                    )));
-                }
-                FrameSync::new(offset, base.drift_ppm())
-                    .map_err(|e| StitchError::Calibration(e.to_string()))?
-            }
+        match config.sync_offset_us {
+            Some(offset_us) => FrameSync::new(offset_us, base.drift_ppm())
+                .map_err(|e| StitchError::Calibration(e.to_string()))?,
             None => base,
         }
     } else {
@@ -2090,14 +2077,15 @@ fn prepare_replay(
     }
 }
 
-fn zero_frame_error(start_frame: u64, start_secs: f64, sync_offset: i64) -> StitchError {
+fn zero_frame_error(start_frame: u64, start_secs: f64, sync_offset_us: i64) -> StitchError {
     if start_frame > 0 {
         StitchError::Other(format!(
             "no video frames remain at start time ({start_secs:.2}s)"
         ))
-    } else if sync_offset != 0 {
+    } else if sync_offset_us != 0 {
         StitchError::Other(format!(
-            "no video frames produced (sync offset {sync_offset} exceeds available frames)"
+            "no video frames produced (sync offset {:.3} ms exceeds available media)",
+            sync_offset_us as f64 / 1000.0
         ))
     } else {
         StitchError::Other("no video frames produced from input".into())
@@ -2412,7 +2400,7 @@ mod tests {
             };
             match case {
                 0 => cfg.window = ProcessingWindow::from_start(1.0).unwrap(),
-                1 => cfg.sync_offset = Some(0),
+                1 => cfg.sync_offset_us = Some(0),
                 2 => cfg.audio = Some(AudioMode::CopyFrom(0)),
                 _ => {}
             }
@@ -3685,23 +3673,23 @@ mod tests {
         assert!(err.to_string().contains("max_frames"), "{err}");
         assert!(!new_zero_max.exists());
 
-        // 2. Out-of-range sync_offset rejected upfront without touching existing output.
+        // 2. Out-of-range sync_offset_us rejected upfront without touching existing output.
         let err = run_stitch_job(
             SourceSpec::stereo_files(clip.as_path(), clip.as_path()).into(),
             stereo_cal(64, 32).into(),
             &existing,
             StitchConfig {
-                sync_offset: Some(999_999),
+                sync_offset_us: Some(reco_core::calibration::MAX_SYNC_OFFSET_US + 1),
                 ..base_cfg()
             },
             StitchHooks::default(),
             &stop,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("sync_offset"), "{err}");
+        assert!(err.to_string().contains("sync_offset_us"), "{err}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
 
-        // 3. In-range sync_offset past clip length produces 0 video frames: returns error,
+        // 3. In-range sync_offset_us past clip length produces 0 video frames: returns error,
         // removes newly created output, and preserves pre-existing output intact.
         let new_oob_sync = dir.path().join("oob_sync.mp4");
         for (target, existed) in [(&new_oob_sync, false), (&existing, true)] {
@@ -3710,7 +3698,7 @@ mod tests {
                 stereo_cal(64, 32).into(),
                 target,
                 StitchConfig {
-                    sync_offset: Some(100),
+                    sync_offset_us: Some(5_000_000),
                     ..base_cfg()
                 },
                 StitchHooks::default(),
@@ -3718,7 +3706,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.to_string().contains("sync offset 100"),
+                err.to_string().contains("sync offset 5000.000 ms"),
                 "unexpected 0-frame sync error: {err}"
             );
             if existed {

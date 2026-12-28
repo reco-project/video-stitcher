@@ -215,7 +215,7 @@ fn separate_and_combined_project_export_handles_multi_chapter_clips_and_chapters
                     ],
                 },
                 calibration: None,
-                sync: Some(PeriodSync::with_offset(0)),
+                sync: Some(PeriodSync::with_offset_us(0)),
                 audio: Some(PeriodAudio::Camera { index: 0 }),
                 clips: vec![
                     PeriodClip {
@@ -1023,7 +1023,7 @@ fn combined_export_preserves_bframe_seam_timing_fmp4_zero_bframes_and_mkv_opus()
     assert!((tone_hz_in(&mkv_out, "0.2", "0.4") - 450.0).abs() < 35.0);
     assert!((tone_hz_in(&mkv_out, "1.2", "0.4") - 850.0).abs() < 35.0);
 
-    // Single period with multiple clips must preserve an explicit `sync_offset` override.
+    // Single period with multiple clips must preserve an explicit `sync_offset_us` override.
     let multi_clip_sync_project = Project {
         schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
         title: None,
@@ -1053,8 +1053,8 @@ fn combined_export_preserves_bframe_seam_timing_fmp4_zero_bframes_and_mkv_opus()
         }],
     };
     let mut sync_cfg = fast_cpu_stitch_config();
-    // 1-second 30 fps clip shifted by 27 frames leaves only 3 overlapping stereo frames.
-    sync_cfg.sync_offset = Some(27);
+    // 1-second 30 fps clip shifted by 900 ms (27 frames) leaves only 3 overlapping stereo frames.
+    sync_cfg.sync_offset_us = Some(900_000);
     let sync_dir = dir.path().join("sync_preserved");
     let sync_res = run_project_job(
         &multi_clip_sync_project,
@@ -1076,7 +1076,7 @@ fn combined_export_preserves_bframe_seam_timing_fmp4_zero_bframes_and_mkv_opus()
     assert_eq!(sync_res.entries.len(), 2);
     assert_eq!(
         sync_res.entries[1].frames_processed, 3,
-        "explicit sync_offset=27 must cap clip 2 to 3 overlapping frames instead of 6"
+        "explicit sync_offset_us=900_000 must cap clip 2 to 3 overlapping frames instead of 6"
     );
 
     // 60 fps H.264 + 48 kHz AAC with `[0.0, 0.5)` + `[0.5, 1.0)` across MP4, fMP4, and MKV:

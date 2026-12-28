@@ -7,8 +7,9 @@ use crate::projection;
 
 /// Maximum allowed dimension (width or height) in pixels.
 pub const MAX_DIM: u32 = 8192;
-const SCHEMA_VERSION: u32 = 3;
-const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
+const SCHEMA_VERSION: u32 = 4;
+/// Maximum allowed temporal sync offset in microseconds (±1 hour).
+pub const MAX_SYNC_OFFSET_US: i64 = 3_600_000_000;
 /// Maximum realistic inter-camera clock drift in parts per million (±1%).
 pub const MAX_SYNC_DRIFT_PPM: f64 = 10_000.0;
 const VALIDATION_EPSILON: f64 = 1e-6;
@@ -102,22 +103,32 @@ pub enum CalibrationError {
         /// Actual lens count.
         found: usize,
     },
-    /// `sync_offset` is outside the allowed frame range.
-    #[error("sync_offset must be in [{min}, {max}] frames, got {value}")]
-    SyncOffsetOutOfRange {
-        /// Offending value.
-        value: i64,
-        /// Minimum allowed.
-        min: i64,
-        /// Maximum allowed.
-        max: i64,
+    /// A camera frame rate rational is non-positive or the camera list is empty.
+    #[error("camera[{camera}] frame rate must be positive, got {num}/{den}")]
+    InvalidFrameRate {
+        /// Camera index.
+        camera: usize,
+        /// Numerator.
+        num: u32,
+        /// Denominator.
+        den: u32,
+    },
+    /// A millisecond sync-offset string could not be parsed as a finite decimal number.
+    #[error("invalid sync offset '{value}': expected a finite decimal number in milliseconds")]
+    InvalidSyncOffset {
+        /// Rejected input string.
+        value: String,
     },
 }
 
-/// Validated stereo frame-pairing schedule from initial `offset` and clock `drift_ppm`.
+/// Validated stereo temporal sync model: initial overlap-origin `offset_us` and clock `drift_ppm`.
+///
+/// Positive `offset_us` skips camera 1 (right) leading media before aligned time 0;
+/// negative `offset_us` skips camera 0 (left) leading media. `drift_ppm` measures camera 1's
+/// clock relative to camera 0 (positive = camera 1 runs faster than camera 0).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameSync {
-    offset: i64,
+    offset_us: i64,
     drift_ppm: f64,
 }
 
@@ -128,23 +139,33 @@ impl Default for FrameSync {
     }
 }
 
+fn validate_sync_offset_us(offset_us: i64) -> Result<(), CalibrationError> {
+    if !(-MAX_SYNC_OFFSET_US..=MAX_SYNC_OFFSET_US).contains(&offset_us) {
+        return Err(CalibrationError::OutOfRange {
+            field: "sync_offset_us".into(),
+            value: offset_us as f64,
+            min: -MAX_SYNC_OFFSET_US as f64,
+            max: MAX_SYNC_OFFSET_US as f64,
+        });
+    }
+    Ok(())
+}
+
 impl FrameSync {
-    /// Zero offset and zero clock drift (1:1 pairing from frame 0).
+    /// Zero offset and zero clock drift (1:1 pairing from time 0).
     pub const ZERO: Self = Self {
-        offset: 0,
+        offset_us: 0,
         drift_ppm: 0.0,
     };
 
-    /// Construct a constant-offset schedule with zero clock drift.
-    pub const fn with_offset(offset: i64) -> Self {
-        Self {
-            offset,
-            drift_ppm: 0.0,
-        }
+    /// Construct a validated constant-offset sync with zero clock drift.
+    pub fn with_offset_us(offset_us: i64) -> Result<Self, CalibrationError> {
+        Self::new(offset_us, 0.0)
     }
 
-    /// Construct a validated stereo sync schedule with initial `offset` and `drift_ppm`.
-    pub fn new(offset: i64, drift_ppm: f64) -> Result<Self, CalibrationError> {
+    /// Construct a validated stereo sync schedule with initial `offset_us` and `drift_ppm`.
+    pub fn new(offset_us: i64, drift_ppm: f64) -> Result<Self, CalibrationError> {
+        validate_sync_offset_us(offset_us)?;
         expect_finite("sync_drift_ppm", drift_ppm)?;
         expect_in_range(
             "sync_drift_ppm",
@@ -153,102 +174,510 @@ impl FrameSync {
             MAX_SYNC_DRIFT_PPM,
         )?;
         Ok(Self {
-            offset,
+            offset_us,
             drift_ppm: if drift_ppm == 0.0 { 0.0 } else { drift_ppm },
         })
     }
 
-    /// Initial stereo frame offset at aligned frame 0 (positive skips right leading frames).
-    pub const fn offset(&self) -> i64 {
-        self.offset
+    /// Construct a validated [`FrameSync`] from an integer frame offset at rational `fps_rational`.
+    pub fn from_frames(
+        offset_frames: i64,
+        fps_rational: (u32, u32),
+        drift_ppm: f64,
+    ) -> Result<Self, CalibrationError> {
+        let (num, den) = fps_rational;
+        if num == 0 || den == 0 {
+            return Err(CalibrationError::InvalidFrameRate {
+                camera: 0,
+                num,
+                den,
+            });
+        }
+        let mag_num = u128::from(offset_frames.unsigned_abs())
+            .saturating_mul(1_000_000)
+            .saturating_mul(u128::from(den));
+        let mag_us = (mag_num + u128::from(num) / 2) / u128::from(num);
+        let mag_i64 = i64::try_from(mag_us).map_err(|_| CalibrationError::OutOfRange {
+            field: "sync_offset_us".into(),
+            value: if offset_frames < 0 {
+                -(mag_us as f64)
+            } else {
+                mag_us as f64
+            },
+            min: -MAX_SYNC_OFFSET_US as f64,
+            max: MAX_SYNC_OFFSET_US as f64,
+        })?;
+        let offset_us = if offset_frames < 0 {
+            mag_i64.checked_neg().ok_or(CalibrationError::OutOfRange {
+                field: "sync_offset_us".into(),
+                value: -(mag_us as f64),
+                min: -MAX_SYNC_OFFSET_US as f64,
+                max: MAX_SYNC_OFFSET_US as f64,
+            })?
+        } else {
+            mag_i64
+        };
+        Self::new(offset_us, drift_ppm)
+    }
+
+    /// Parse a signed decimal millisecond string into validated integer microseconds
+    /// using exact decimal arithmetic (half-away-from-zero rounding, no `f64` precision loss).
+    pub fn parse_offset_ms(raw: &str) -> Result<i64, CalibrationError> {
+        let s = raw.trim();
+        let invalid = || CalibrationError::InvalidSyncOffset {
+            value: raw.to_owned(),
+        };
+        if s.is_empty() {
+            return Err(invalid());
+        }
+        let (neg, body) = match s.as_bytes()[0] {
+            b'-' => (true, &s[1..]),
+            b'+' => (false, &s[1..]),
+            _ => (false, s),
+        };
+        if body.is_empty() {
+            return Err(invalid());
+        }
+        let (int_str, frac_str) = match body.split_once('.') {
+            Some((i, f)) => {
+                if f.contains('.') {
+                    return Err(invalid());
+                }
+                (i, f)
+            }
+            None => (body, ""),
+        };
+        if (int_str.is_empty() && frac_str.is_empty())
+            || !int_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+
+        let max_us = MAX_SYNC_OFFSET_US as u64;
+        let max_ms = max_us / 1000;
+        let out_of_range = |val: f64| CalibrationError::OutOfRange {
+            field: "sync_offset_us".into(),
+            value: val,
+            min: -(MAX_SYNC_OFFSET_US as f64),
+            max: MAX_SYNC_OFFSET_US as f64,
+        };
+        let int_trimmed = int_str.trim_start_matches('0');
+        let int_ms: u64 = if int_trimmed.is_empty() {
+            0
+        } else if int_trimmed.len() > 12 {
+            return Err(out_of_range(if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }));
+        } else {
+            int_trimmed.parse::<u64>().map_err(|_| invalid())?
+        };
+        if int_ms > max_ms {
+            let signed_us = (int_ms as f64) * 1000.0 * if neg { -1.0 } else { 1.0 };
+            return Err(out_of_range(signed_us));
+        }
+
+        let fbytes = frac_str.as_bytes();
+        let digit = |i: usize| -> u64 { fbytes.get(i).map_or(0, |&b| u64::from(b - b'0')) };
+        let frac_us = digit(0) * 100 + digit(1) * 10 + digit(2);
+        let round_up = u64::from(digit(3) >= 5);
+        let mag_us = int_ms * 1000 + frac_us + round_up;
+        if mag_us > max_us {
+            let signed_us = (mag_us as f64) * if neg { -1.0 } else { 1.0 };
+            return Err(out_of_range(signed_us));
+        }
+        let offset_us = if neg && mag_us > 0 {
+            -(mag_us as i64)
+        } else {
+            mag_us as i64
+        };
+        Ok(Self::with_offset_us(offset_us)?.offset_us())
+    }
+
+    /// Initial stereo temporal offset in microseconds (positive skips right leading media).
+    pub const fn offset_us(&self) -> i64 {
+        self.offset_us
+    }
+    /// Initial stereo temporal offset in milliseconds.
+    pub fn offset_ms(&self) -> f64 {
+        self.offset_us as f64 / 1_000.0
     }
     /// Relative clock drift in parts per million (camera 1 relative to camera 0).
     pub const fn drift_ppm(&self) -> f64 {
         self.drift_ppm
     }
-    /// Leading frames discarded from camera 0 (left) before aligned frame 0.
-    pub const fn left_start(&self) -> u64 {
-        if self.offset < 0 {
-            self.offset.unsigned_abs()
+    const fn left_start_us(&self) -> u64 {
+        if self.offset_us < 0 {
+            self.offset_us.unsigned_abs()
         } else {
             0
         }
     }
-    /// Leading frames discarded from camera 1 (right) before aligned frame 0.
-    pub const fn right_start(&self) -> u64 {
-        if self.offset > 0 {
-            self.offset.unsigned_abs()
+    const fn right_start_us(&self) -> u64 {
+        if self.offset_us > 0 {
+            self.offset_us.unsigned_abs()
         } else {
             0
         }
     }
 
-    /// Cumulative integer frame slip applied to camera 1 at `aligned_frame` (exact `u128` arithmetic).
-    pub fn slip_at(&self, aligned_frame: u64) -> i64 {
-        const SLIP_DENOM: u128 = 1_000_000_000_000_000;
-        if self.drift_ppm == 0.0 || aligned_frame == 0 {
-            return 0;
-        }
-        let rate_scaled = (self.drift_ppm.abs() * 1_000_000_000.0).round() as u128;
-        let mag = ((u128::from(aligned_frame) * rate_scaled + SLIP_DENOM / 2) / SLIP_DENOM) as i64;
-        if self.drift_ppm.is_sign_negative() {
-            -mag
-        } else {
-            mag
-        }
-    }
-
-    /// Zero-based raw frame index in `camera` paired with `aligned_frame` (`None` on `u64` overflow).
-    pub fn camera_frame(
-        &self,
-        camera_count: usize,
-        camera: usize,
-        aligned_frame: u64,
-    ) -> Option<u64> {
+    /// Map an aligned output timestamp `aligned_secs` (on camera 0's unslipped clock) onto
+    /// `camera`'s native media timeline in seconds.
+    pub fn camera_time_secs(&self, camera_count: usize, camera: usize, aligned_secs: f64) -> f64 {
         if camera_count != 2 {
-            return Some(aligned_frame);
+            return aligned_secs;
         }
         match camera {
-            0 => aligned_frame.checked_add(self.left_start()),
+            0 => self.left_start_us() as f64 / 1_000_000.0 + aligned_secs,
             1 => {
-                let base = u128::from(aligned_frame) + u128::from(self.right_start());
-                let slip = self.slip_at(aligned_frame);
-                let raw = if slip >= 0 {
-                    base.checked_add(slip as u128)?
-                } else {
-                    base.checked_sub(u128::from(slip.unsigned_abs()))?
-                };
-                u64::try_from(raw).ok()
+                self.right_start_us() as f64 / 1_000_000.0
+                    + aligned_secs * (1.0 + self.drift_ppm * 1e-6)
             }
-            _ => Some(aligned_frame),
+            _ => aligned_secs,
+        }
+    }
+}
+
+const SLIP_DENOM: u128 = 1_000_000_000_000_000;
+
+#[inline]
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[inline]
+const fn reduce_rate(num: u32, den: u32) -> (u32, u32) {
+    let g = gcd_u128(num as u128, den as u128) as u32;
+    (num / g, den / g)
+}
+
+/// Exact 256-bit unsigned product `(hi, lo)` of two `u128` values.
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a as u64 as u128;
+    let a_hi = a >> 64;
+    let b_lo = b as u64 as u128;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid1 = (ll >> 64) + (lh as u64 as u128) + (hl as u64 as u128);
+    let lo = (ll as u64 as u128) | ((mid1 as u64 as u128) << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid1 >> 64);
+    (hi, lo)
+}
+
+#[inline]
+fn frac_meets(a_num: u128, a_den: u128, b_num: u128, b_den: u128, half_up: bool) -> bool {
+    match mul_u128_wide(a_num, b_den).cmp(&mul_u128_wide(b_num, a_den)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => half_up,
+        std::cmp::Ordering::Less => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CameraSchedule {
+    /// Reduced camera frame rate `(p_c, q_c)`.
+    rate: (u32, u32),
+    /// Reduced rate ratio `R_c / R_out = rate_num / rate_den` (`rate_num >= rate_den >= 1`).
+    rate_num: u128,
+    rate_den: u128,
+    /// Exact integer part of initial start offset `start_us * p_c / (1_000_000 * q_c)`.
+    start_int: u64,
+    /// Exact reduced proper fraction `0 <= start_frac_num < start_frac_den` of start offset.
+    start_frac_num: u128,
+    start_frac_den: u128,
+    /// Scaled clock drift magnitude `round(|drift_ppm| * 10^9)` relative to [`SLIP_DENOM`] (`10^15`).
+    drift_scaled: u128,
+    /// True when `drift_ppm < 0.0` (tie-breaks `.5` down to match signed-slip parity).
+    drift_neg: bool,
+}
+
+impl CameraSchedule {
+    fn identity() -> Self {
+        Self {
+            rate: (0, 0),
+            rate_num: 1,
+            rate_den: 1,
+            start_int: 0,
+            start_frac_num: 0,
+            start_frac_den: 1,
+            drift_scaled: 0,
+            drift_neg: false,
         }
     }
 
-    /// Exact number of aligned output frames available from two recordings.
-    pub fn aligned_frame_count(&self, left_total: u64, right_total: u64) -> u64 {
-        let (la, ra) = (
-            left_total.saturating_sub(self.left_start()),
-            right_total.saturating_sub(self.right_start()),
-        );
-        if la == 0 || ra == 0 {
-            return 0;
+    fn new(rate: (u32, u32), out_rate: (u32, u32), start_us: u64, drift_ppm: f64) -> Self {
+        let (pc, qc) = reduce_rate(rate.0, rate.1);
+        let (po, qo) = reduce_rate(out_rate.0, out_rate.1);
+        let raw_num = u128::from(pc) * u128::from(qo);
+        let raw_den = u128::from(qc) * u128::from(po);
+        let rg = gcd_u128(raw_num, raw_den);
+
+        let start_num = u128::from(start_us) * u128::from(pc);
+        let start_den = 1_000_000_u128 * u128::from(qc);
+        let start_int = (start_num / start_den) as u64;
+        let rem = start_num % start_den;
+        let sg = gcd_u128(rem, start_den);
+
+        let drift_scaled = if drift_ppm == 0.0 {
+            0
+        } else {
+            (drift_ppm.abs() * 1_000_000_000.0).round() as u128
+        };
+        Self {
+            rate: (pc, qc),
+            rate_num: raw_num / rg,
+            rate_den: raw_den / rg,
+            start_int,
+            start_frac_num: rem / sg,
+            start_frac_den: start_den / sg,
+            drift_scaled,
+            drift_neg: drift_ppm.is_sign_negative() && drift_scaled > 0,
         }
-        if self.drift_ppm == 0.0 {
-            return la.min(ra);
+    }
+
+    /// Exact nearest raw frame ordinal for `aligned_frame` using overflow-free `u128` + 256-bit
+    /// rational arithmetic (single combined rounding of start offset, rate ratio, and clock drift).
+    fn raw_frame(&self, aligned_frame: u64) -> Option<u64> {
+        let half_up = !self.drift_neg;
+        if self.rate_num == 1 && self.rate_den == 1 && self.drift_scaled == 0 {
+            let carry = u64::from(frac_meets(
+                self.start_frac_num,
+                self.start_frac_den,
+                1,
+                2,
+                half_up,
+            ));
+            return self
+                .start_int
+                .checked_add(aligned_frame)?
+                .checked_add(carry);
         }
-        let (mut lo, mut hi) = (0u64, la);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self
-                .camera_frame(2, 1, mid)
-                .is_some_and(|f| f < right_total)
-            {
-                lo = mid + 1;
+
+        // Split `aligned_frame * rate_num / rate_den` into `(base_int, base_rem)` first so
+        // multiplying by `drift_scaled` (<= 10^13) never overflows `u128`.
+        // Under negative drift (`|drift| <= 1%`), `base_int` can slightly exceed `u64::MAX`
+        // (up to `ceil(u64::MAX / 0.99) < 2^65`) and still land back within `u64` after
+        // subtracting the drift slip, while `base_int * drift_scaled < 2^109` stays safe.
+        const MAX_NEG_DRIFT_BASE_INT: u128 = (u64::MAX as u128 / 99 + 1) * 100 + 2;
+        let prod = u128::from(aligned_frame) * self.rate_num;
+        let base_int = prod / self.rate_den;
+        let base_rem = prod % self.rate_den;
+        let base_limit = if self.drift_neg {
+            MAX_NEG_DRIFT_BASE_INT
+        } else {
+            u128::from(u64::MAX)
+        };
+        if base_int > base_limit {
+            return None;
+        }
+
+        let (mut int_part, f23, denom): (u128, u128, u128) = if self.drift_scaled == 0 {
+            (
+                u128::from(self.start_int).checked_add(base_int)?,
+                base_rem,
+                self.rate_den,
+            )
+        } else {
+            // Exact slip = `(base_int + base_rem / B) * (drift_scaled / SLIP_DENOM)` on
+            // denominator `D = B * SLIP_DENOM` (`< 2^114 < u128::MAX`).
+            let p_int = base_int * self.drift_scaled;
+            let mut slip_int = p_int / SLIP_DENOM;
+            let slip_rem_a = p_int % SLIP_DENOM;
+
+            let p_rem = base_rem * self.drift_scaled;
+            let cross_q = p_rem / self.rate_den;
+            let cross_r = p_rem % self.rate_den;
+
+            let rem_tot = slip_rem_a + cross_q;
+            slip_int += rem_tot / SLIP_DENOM;
+            let slip_rem = rem_tot % SLIP_DENOM;
+
+            let d = self.rate_den * SLIP_DENOM;
+            let slip_frac = slip_rem * self.rate_den + cross_r;
+            let base_frac = base_rem * SLIP_DENOM;
+
+            if !self.drift_neg {
+                let mut ip = u128::from(self.start_int)
+                    .checked_add(base_int)?
+                    .checked_add(slip_int)?;
+                let mut f = base_frac + slip_frac;
+                if f >= d {
+                    ip = ip.checked_add(1)?;
+                    f -= d;
+                }
+                (ip, f, d)
             } else {
-                hi = mid;
+                // `|drift| <= 1%`, so `slip <= base / 100 <= base` always holds.
+                let mut ip = u128::from(self.start_int)
+                    .checked_add(base_int)?
+                    .checked_sub(slip_int)?;
+                let f = if base_frac >= slip_frac {
+                    base_frac - slip_frac
+                } else {
+                    ip = ip.checked_sub(1)?;
+                    d + base_frac - slip_frac
+                };
+                (ip, f, d)
+            }
+        };
+
+        // Combine `start_frac_num / start_frac_den + f23 / denom` in `[0, 2)` and round once.
+        let s_n = self.start_frac_num;
+        let s_d = self.start_frac_den;
+        let two_sn = s_n * 2;
+        let carry: u128 = if two_sn >= s_d {
+            if frac_meets(f23, denom, 3 * s_d - two_sn, 2 * s_d, half_up) {
+                2
+            } else if two_sn == s_d && f23 == 0 {
+                u128::from(half_up)
+            } else {
+                1
+            }
+        } else {
+            u128::from(frac_meets(f23, denom, s_d - two_sn, 2 * s_d, half_up))
+        };
+        int_part = int_part.checked_add(carry)?;
+        u64::try_from(int_part).ok()
+    }
+}
+
+/// Deterministic multi-camera frame-pairing schedule derived from per-camera rational frame rates
+/// and a validated [`FrameSync`].
+///
+/// Output cadence is the exact rational minimum across cameras (`R_out = min(R_c)`). When all
+/// cameras share the same reduced rational rate, pairing stays 1:1 with exact drift slips; when
+/// rates differ, faster cameras are decimated to `R_out` while camera 0 remains the unslipped
+/// clock master.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingSchedule {
+    output_rate: Option<(u32, u32)>,
+    cameras: Vec<CameraSchedule>,
+}
+
+impl PairingSchedule {
+    /// Build a schedule for concrete per-camera rational rates `(num, den)` and `sync`.
+    pub fn new(camera_rates: &[(u32, u32)], sync: FrameSync) -> Result<Self, CalibrationError> {
+        if camera_rates.is_empty() {
+            return Err(CalibrationError::NoLenses);
+        }
+        let mut reduced = Vec::with_capacity(camera_rates.len());
+        for (camera, &(num, den)) in camera_rates.iter().enumerate() {
+            if num == 0 || den == 0 {
+                return Err(CalibrationError::InvalidFrameRate { camera, num, den });
+            }
+            reduced.push(reduce_rate(num, den));
+        }
+        let mut min_rate = reduced[0];
+        for &rate in &reduced[1..] {
+            if u64::from(rate.0) * u64::from(min_rate.1) < u64::from(min_rate.0) * u64::from(rate.1)
+            {
+                min_rate = rate;
             }
         }
-        lo
+        let cam_count = reduced.len();
+        let cameras = reduced
+            .into_iter()
+            .enumerate()
+            .map(|(cam, rate)| {
+                let (start_us, drift_ppm) = if cam_count == 2 {
+                    match cam {
+                        0 => (sync.left_start_us(), 0.0),
+                        1 => (sync.right_start_us(), sync.drift_ppm()),
+                        _ => (0, 0.0),
+                    }
+                } else {
+                    (0, 0.0)
+                };
+                CameraSchedule::new(rate, min_rate, start_us, drift_ppm)
+            })
+            .collect();
+        Ok(Self {
+            output_rate: Some(min_rate),
+            cameras,
+        })
+    }
+
+    /// Construct a 1:1 zero-offset identity schedule for `camera_count` streams whose frame rate
+    /// is unknown.
+    pub fn identity(camera_count: usize) -> Self {
+        Self {
+            output_rate: None,
+            cameras: vec![CameraSchedule::identity(); camera_count],
+        }
+    }
+
+    /// Exact reduced rational output cadence `(num, den)`, or `None` for an unknown-rate identity schedule.
+    pub const fn output_fps_rational(&self) -> Option<(u32, u32)> {
+        self.output_rate
+    }
+
+    /// Floating-point output cadence in frames per second, or `None` when unknown.
+    pub fn output_fps(&self) -> Option<f64> {
+        self.output_rate
+            .map(|(num, den)| f64::from(num) / f64::from(den))
+    }
+
+    /// Zero-based raw frame ordinal in `camera` paired with `aligned_frame` (`None` on overflow
+    /// or out-of-range camera).
+    pub fn camera_frame(&self, camera: usize, aligned_frame: u64) -> Option<u64> {
+        self.cameras.get(camera)?.raw_frame(aligned_frame)
+    }
+
+    /// Exact number of aligned output frames available across all cameras given `camera_totals`.
+    pub fn aligned_frame_count(&self, camera_totals: &[u64]) -> u64 {
+        if camera_totals.is_empty() || camera_totals.len() != self.cameras.len() {
+            return 0;
+        }
+        let mut fast_1to1 = true;
+        let mut fast_min = u64::MAX;
+        for (cam, (&total, sched)) in camera_totals.iter().zip(&self.cameras).enumerate() {
+            let Some(first) = self.camera_frame(cam, 0) else {
+                return 0;
+            };
+            if first >= total {
+                return 0;
+            }
+            if sched.rate_num != sched.rate_den || sched.drift_scaled != 0 {
+                fast_1to1 = false;
+            } else {
+                fast_min = fast_min.min(total - first);
+            }
+        }
+        if fast_1to1 {
+            return fast_min;
+        }
+        // Pure binary search over `u64` aligned ordinals (`0..u64::MAX`), completely immune
+        // to `u128` upper-bound overflow for arbitrary rational rate ratios and `u64::MAX` totals.
+        let mut cap = u64::MAX;
+        for (cam, &total) in camera_totals.iter().enumerate() {
+            if self.camera_frame(cam, cap - 1).is_some_and(|f| f < total) {
+                continue;
+            }
+            let (mut lo, mut hi) = (0u64, cap - 1);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.camera_frame(cam, mid).is_some_and(|f| f < total) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            cap = hi;
+        }
+        cap
     }
 }
 
@@ -598,9 +1027,9 @@ pub struct ArchivedCalibration {
     pub projection: Projection,
     /// Virtual-camera framing.
     pub framing: Framing,
-    /// Temporal sync offset in frames.
+    /// Temporal sync offset in microseconds (positive skips right leading media).
     #[serde(default)]
-    pub sync_offset: i64,
+    pub sync_offset_us: i64,
     /// Relative inter-camera clock drift in ppm.
     #[serde(default)]
     pub sync_drift_ppm: f64,
@@ -619,7 +1048,7 @@ impl ArchivedCalibration {
             lenses: cal.lenses.clone(),
             projection: cal.projection.clone(),
             framing: cal.framing,
-            sync_offset: cal.sync_offset,
+            sync_offset_us: cal.sync_offset_us,
             sync_drift_ppm: cal.sync_drift_ppm,
             field_corners: cal.field_corners.clone(),
         }
@@ -630,7 +1059,7 @@ impl ArchivedCalibration {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
-    /// Document schema version (validated against current version `3`).
+    /// Document schema version (validated against current version `4`).
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Per-source optical models, one per logical camera.
@@ -639,9 +1068,9 @@ pub struct Calibration {
     pub projection: Projection,
     /// Calibrated virtual-camera leveling/centering frame.
     pub framing: Framing,
-    /// Temporal sync offset in frames (positive skips right leading frames).
+    /// Temporal sync offset in microseconds (positive skips right leading media).
     #[serde(default)]
-    pub sync_offset: i64,
+    pub sync_offset_us: i64,
     /// Relative inter-camera clock drift in ppm (camera 1 relative to camera 0).
     #[serde(default)]
     pub sync_drift_ppm: f64,
@@ -664,7 +1093,7 @@ impl Calibration {
             lenses,
             projection: projection.into(),
             framing,
-            sync_offset: 0,
+            sync_offset_us: 0,
             sync_drift_ppm: 0.0,
             field_corners: None,
             metadata: None,
@@ -672,9 +1101,9 @@ impl Calibration {
         }
     }
 
-    /// Derive the validated stereo [`FrameSync`] schedule from `sync_offset` and `sync_drift_ppm`.
+    /// Derive the validated stereo [`FrameSync`] schedule from `sync_offset_us` and `sync_drift_ppm`.
     pub fn frame_sync(&self) -> Result<FrameSync, CalibrationError> {
-        FrameSync::new(self.sync_offset, self.sync_drift_ppm)
+        FrameSync::new(self.sync_offset_us, self.sync_drift_ppm)
     }
 
     /// Whether `self` and `other` have identical calibration parameters (ignoring `metadata` and `archive`).
@@ -683,7 +1112,7 @@ impl Calibration {
             && self.lenses == other.lenses
             && self.projection == other.projection
             && self.framing == other.framing
-            && self.sync_offset == other.sync_offset
+            && self.sync_offset_us == other.sync_offset_us
             && self.sync_drift_ppm == other.sync_drift_ppm
             && self.field_corners == other.field_corners
     }
@@ -768,13 +1197,7 @@ impl Calibration {
             expect_finite(name, val)?;
         }
         self.field_boundary()?;
-        if !(-MAX_SYNC_OFFSET_FRAMES..=MAX_SYNC_OFFSET_FRAMES).contains(&self.sync_offset) {
-            return Err(CalibrationError::SyncOffsetOutOfRange {
-                value: self.sync_offset,
-                min: -MAX_SYNC_OFFSET_FRAMES,
-                max: MAX_SYNC_OFFSET_FRAMES,
-            });
-        }
+        validate_sync_offset_us(self.sync_offset_us)?;
         expect_finite("sync_drift_ppm", self.sync_drift_ppm)?;
         expect_in_range(
             "sync_drift_ppm",
@@ -845,7 +1268,7 @@ mod tests {
             tilt: 0.3,
             roll: -0.12,
         };
-        full.sync_offset = 67;
+        full.sync_offset_us = 2_233_333;
         full.sync_drift_ppm = -37.7;
         full.field_corners = Some(FieldCorners {
             corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
@@ -934,12 +1357,12 @@ mod tests {
         }
         for (ver, json) in [
             (
-                2u32,
-                r#"{"schema_version":2,"lenses":[],"projection":{"type":"l-shape"}}"#,
+                3u32,
+                r#"{"schema_version":3,"lenses":[],"projection":{"type":"l-shape"}}"#,
             ),
             (
-                4,
-                r#"{"schema_version":4,"future":true,"projection":{"type":"future"}}"#,
+                5,
+                r#"{"schema_version":5,"future":true,"projection":{"type":"future"}}"#,
             ),
         ] {
             std::fs::write(&path, json).unwrap();
@@ -947,7 +1370,7 @@ mod tests {
                 matches!(Calibration::from_file(&path), Err(CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion { found })) if found == ver)
             );
         }
-        for ver in [0, 2, SCHEMA_VERSION + 1] {
+        for ver in [0, 3, SCHEMA_VERSION + 1] {
             let mut bad = valid_cal();
             bad.schema_version = ver;
             assert!(
@@ -977,8 +1400,8 @@ mod tests {
                 c.lenses.pop();
             },
             |c| c.projection = Projection::Cylinder(Default::default()),
-            |c| c.sync_offset = MAX_SYNC_OFFSET_FRAMES + 1,
-            |c| c.sync_offset = i64::MIN,
+            |c| c.sync_offset_us = MAX_SYNC_OFFSET_US + 1,
+            |c| c.sync_offset_us = i64::MIN,
         ];
         for mutate in bad_cases {
             let mut c = valid_cal();
@@ -1045,56 +1468,206 @@ mod tests {
     }
 
     #[test]
-    fn frame_sync_slip_cadence_holds_45_minute_timeline_within_half_frame() {
+    fn pairing_schedule_matches_45_minute_slip_cadence_and_signed_ties() {
         const FRAMES_45M: u64 = 45 * 60 * 30;
-        for (drift_ppm, offset, step, expected) in [
+        for (drift_ppm, offset_frames, step, expected) in [
             (-37.7, 12_i64, 0_u64, vec![13_263_u64, 39_788, 66_313]),
             (37.7, -15_i64, 2_u64, vec![13_263_u64, 39_788, 66_313]),
         ] {
-            let sync = FrameSync::new(offset, drift_ppm).unwrap();
-            let mut prev_r = sync.camera_frame(2, 1, 0).unwrap();
+            let sync = FrameSync::from_frames(offset_frames, (30, 1), drift_ppm).unwrap();
+            let sched = PairingSchedule::new(&[(30, 1), (30, 1)], sync).unwrap();
+            assert_eq!(sched.output_fps_rational(), Some((30, 1)));
+
+            let left_start = if offset_frames < 0 {
+                offset_frames.unsigned_abs()
+            } else {
+                0
+            };
+            let right_start = if offset_frames > 0 {
+                offset_frames.unsigned_abs()
+            } else {
+                0
+            };
+            let mut prev_r = sched.camera_frame(1, 0).unwrap();
+            assert_eq!(prev_r, right_start);
             let mut slips = Vec::new();
             for n in 1..=FRAMES_45M {
                 let (l, r) = (
-                    sync.camera_frame(2, 0, n).unwrap(),
-                    sync.camera_frame(2, 1, n).unwrap(),
+                    sched.camera_frame(0, n).unwrap(),
+                    sched.camera_frame(1, n).unwrap(),
                 );
-                assert_eq!(l, sync.left_start() + n);
+                assert_eq!(l, left_start + n);
                 let delta = r - prev_r;
                 if delta != 1 {
                     assert_eq!(delta, step);
                     slips.push(n);
                 }
-                let ideal = sync.right_start() as f64 + n as f64 * (1.0 + drift_ppm * 1e-6);
+                let ideal = right_start as f64 + n as f64 * (1.0 + drift_ppm * 1e-6);
                 assert!((r as f64 - ideal).abs() <= 0.5 + 1e-9);
                 prev_r = r;
             }
-            assert_eq!(
-                (slips, sync.slip_at(FRAMES_45M)),
-                (expected, if drift_ppm < 0.0 { -3 } else { 3 })
-            );
+            assert_eq!(slips, expected);
         }
-        let fast = FrameSync::new(0, 10_000.0).unwrap();
-        let slow = FrameSync::new(0, -10_000.0).unwrap();
+
+        // Exact half-tie parity for positive and negative clock drift.
+        let fast = PairingSchedule::new(&[(30, 1), (30, 1)], FrameSync::new(0, 10_000.0).unwrap())
+            .unwrap();
+        let slow = PairingSchedule::new(&[(30, 1), (30, 1)], FrameSync::new(0, -10_000.0).unwrap())
+            .unwrap();
         assert_eq!(
             (
-                fast.camera_frame(2, 1, 50),
-                fast.aligned_frame_count(1000, 1000)
+                fast.camera_frame(1, 50),
+                fast.aligned_frame_count(&[1000, 1000])
             ),
             (Some(51), 990)
         );
         assert_eq!(
             (
-                slow.camera_frame(2, 1, 50),
-                slow.aligned_frame_count(1000, 995),
-                slow.aligned_frame_count(100, 50)
+                slow.camera_frame(1, 50),
+                slow.aligned_frame_count(&[1000, 995]),
+                slow.aligned_frame_count(&[100, 50])
             ),
             (Some(49), 1000, 51)
         );
+        let mono = PairingSchedule::new(&[(30, 1)], FrameSync::new(0, 10_000.0).unwrap()).unwrap();
+        let tri = PairingSchedule::new(
+            &[(30, 1), (30, 1), (30, 1)],
+            FrameSync::new(0, 10_000.0).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            (fast.camera_frame(1, 0, 123), fast.camera_frame(3, 1, 123)),
+            (mono.camera_frame(0, 123), tri.camera_frame(1, 123)),
             (Some(123), Some(123))
         );
         assert_eq!(FrameSync::new(0, -0.0).unwrap().drift_ppm().to_bits(), 0);
+        assert!(FrameSync::with_offset_us(MAX_SYNC_OFFSET_US + 1).is_err());
+        assert!(FrameSync::with_offset_us(-MAX_SYNC_OFFSET_US - 1).is_err());
+    }
+
+    #[test]
+    fn pairing_schedule_mixed_fps_ratios_phase_drift_overflow_and_counts() {
+        // 30 + 60 fps with sub-slow-frame phase (+16_667 us = 1 frame @ 60 fps) locks odd frames.
+        let s30_60 = PairingSchedule::new(
+            &[(30, 1), (60, 1)],
+            FrameSync::with_offset_us(16_667).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s30_60.output_fps_rational(), Some((30, 1)));
+        for n in 0..10 {
+            assert_eq!(s30_60.camera_frame(0, n), Some(n));
+            assert_eq!(s30_60.camera_frame(1, n), Some(2 * n + 1));
+        }
+
+        // Combined single rounding: 7 ms right offset @ 60 fps (0.42 frames) + 1000 ppm at n=50
+        // gives 100.52 -> 101 (not 100 from separate rounding).
+        let combined =
+            PairingSchedule::new(&[(30, 1), (60, 1)], FrameSync::new(7_000, 1_000.0).unwrap())
+                .unwrap();
+        assert_eq!(combined.camera_frame(1, 50), Some(101));
+
+        // 29.97 + 59.94 fps reduces exactly to 2:1 with zero cumulative drift.
+        let ntsc =
+            PairingSchedule::new(&[(30_000, 1001), (60_000, 1001)], FrameSync::ZERO).unwrap();
+        assert_eq!(ntsc.output_fps_rational(), Some((30_000, 1001)));
+        assert_eq!(ntsc.camera_frame(1, 100_000), Some(200_000));
+
+        // 25 + 30 fps periodic nearest-frame sequence [0, 1, 2, 4, 5, 6].
+        let pal_ntsc = PairingSchedule::new(&[(25, 1), (30, 1)], FrameSync::ZERO).unwrap();
+        let cam1: Vec<_> = (0..6)
+            .map(|n| pal_ntsc.camera_frame(1, n).unwrap())
+            .collect();
+        assert_eq!(cam1, vec![0, 1, 2, 4, 5, 6]);
+
+        // 60 + 30 fps with -1% right drift: 600/299 input frames yield 300 aligned frames.
+        let neg_drift =
+            PairingSchedule::new(&[(60, 1), (30, 1)], FrameSync::new(0, -10_000.0).unwrap())
+                .unwrap();
+        assert_eq!(neg_drift.output_fps_rational(), Some((30, 1)));
+        assert_eq!(neg_drift.aligned_frame_count(&[600, 299]), 300);
+
+        // 129-bit intermediate stress test: large reduced rationals at 3M frames never overflow.
+        let large = PairingSchedule::new(
+            &[(30_000_001, 1_000_000), (60_000_003, 1_000_000)],
+            FrameSync::new(12_345, 37.7).unwrap(),
+        )
+        .unwrap();
+        let f = large.camera_frame(1, 3_000_000).unwrap();
+        let expected =
+            ((0.012345_f64 + 3_000_000.0 * (1.0 + 37.7e-6) / 30.000001) * 60.000003).round() as u64;
+        assert!(
+            (f as i64 - expected as i64).abs() <= 1,
+            "f={f}, expected={expected}"
+        );
+
+        // 3-camera mixed-FPS (30 + 60 + 30).
+        let tri_mixed =
+            PairingSchedule::new(&[(30, 1), (60, 1), (30, 1)], FrameSync::ZERO).unwrap();
+        assert_eq!(tri_mixed.output_fps_rational(), Some((30, 1)));
+        assert_eq!(tri_mixed.aligned_frame_count(&[100, 199, 100]), 100);
+        assert_eq!(
+            (
+                tri_mixed.camera_frame(0, 99),
+                tri_mixed.camera_frame(1, 99),
+                tri_mixed.camera_frame(2, 99)
+            ),
+            (Some(99), Some(198), Some(99))
+        );
+
+        // Extreme u128 stress: large reduced rates near 2^31 with u64::MAX total never overflow.
+        let p = 1u32 << 31;
+        let extreme = PairingSchedule::new(&[(p, p + 1), (p + 1, p)], FrameSync::ZERO).unwrap();
+        assert_eq!(extreme.aligned_frame_count(&[10, u64::MAX]), 10);
+
+        // Negative drift bringing an overflowing `aligned * rate_num` intermediate back into `u64`.
+        let neg_60 =
+            PairingSchedule::new(&[(30, 1), (60, 1)], FrameSync::new(0, -10_000.0).unwrap())
+                .unwrap();
+        assert_eq!(
+            neg_60.camera_frame(1, 1u64 << 63),
+            Some(18_262_276_632_972_456_100)
+        );
+        let neg_count = neg_60.aligned_frame_count(&[u64::MAX, u64::MAX]);
+        assert!(neg_count > (1u64 << 63));
+        assert!(neg_60.camera_frame(1, neg_count - 1).is_some());
+        assert!(neg_60.camera_frame(1, neg_count).is_none());
+
+        // Exact decimal millisecond parsing avoids IEEE-754 half-tie drift (e.g. 1024.9995 ms).
+        for (raw, expected) in [
+            ("0", 0),
+            ("-0.0004", 0),
+            ("+0.0005", 1),
+            ("-0.0005", -1),
+            ("1024.9995", 1_025_000),
+            ("-1024.9995", -1_025_000),
+            ("16.6665", 16_667),
+            ("16.666499999", 16_666),
+            ("3600000.0004", MAX_SYNC_OFFSET_US),
+            ("-3600000.0004", -MAX_SYNC_OFFSET_US),
+            ("0000000000000000010.5", 10_500),
+        ] {
+            assert_eq!(
+                FrameSync::parse_offset_ms(raw).unwrap(),
+                expected,
+                "raw={raw}"
+            );
+        }
+        for bad in [
+            "",
+            "+",
+            "-",
+            ".",
+            "1.2.3",
+            "1e3",
+            "NaN",
+            "inf",
+            "3600000.0005",
+            "-3600000.0005",
+            "999999999999999",
+        ] {
+            assert!(FrameSync::parse_offset_ms(bad).is_err(), "bad={bad}");
+        }
+
+        // Exact 256-bit wide multiply boundary check: (2^128 - 1)^2 = (2^128 - 2) * 2^128 + 1.
+        assert_eq!(mul_u128_wide(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
     }
 }

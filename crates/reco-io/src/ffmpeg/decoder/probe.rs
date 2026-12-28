@@ -64,6 +64,27 @@ pub(super) fn probe_hdr_frame_side_data(
     HdrStaticMetadata::default()
 }
 
+/// Exact ordering of two positive rational frame rates `(num, den)`.
+pub(crate) fn compare_rates(a: (u32, u32), b: (u32, u32)) -> std::cmp::Ordering {
+    (u64::from(a.0) * u64::from(b.1)).cmp(&(u64::from(b.0) * u64::from(a.1)))
+}
+
+/// Exact rational check that two positive frame rates differ by at most 1 ppm
+/// (`|a - b| / max(a, b) <= 1 / 1_000_000`).
+///
+/// Permits equivalent container representations such as `30000/1001` vs `2997/100`
+/// (exact 1.0 ppm) while rejecting drifting rates like `30` vs `30.002` (~67 ppm)
+/// or `30` vs `29.97` (~1000 ppm).
+pub(crate) fn rates_within_1ppm(a: (u32, u32), b: (u32, u32)) -> bool {
+    if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
+        return false;
+    }
+    let lhs = u128::from(a.0) * u128::from(b.1);
+    let rhs = u128::from(b.0) * u128::from(a.1);
+    let (lo, hi) = if lhs <= rhs { (lhs, rhs) } else { (rhs, lhs) };
+    (hi - lo) * 1_000_000 <= hi
+}
+
 /// Container metadata for chain compatibility checks, without decoding frames.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordingMetadata {
@@ -1090,5 +1111,24 @@ mod tests {
             ),
             Some(ffmpeg::Rational(4000, 33))
         );
+    }
+
+    #[test]
+    fn rates_within_1ppm_is_exact_rational() {
+        assert!(super::rates_within_1ppm((30, 1), (30, 1)));
+        assert!(super::rates_within_1ppm((30, 1), (60, 2)));
+        // Exact 1.0 ppm boundary: 30000/1001 vs 2997/100 => (3_000_000 - 2_999_997) / 3_000_000 = 1e-6.
+        assert!(super::rates_within_1ppm((30000, 1001), (2997, 100)));
+        assert!(super::rates_within_1ppm((2997, 100), (30000, 1001)));
+        assert!(super::rates_within_1ppm((60000, 1001), (19001, 317)));
+        assert!(super::rates_within_1ppm((1_000_000, 1), (999_999, 1)));
+        // Just over 1.0 ppm.
+        assert!(!super::rates_within_1ppm((999_999, 1), (999_998, 1)));
+        assert!(!super::rates_within_1ppm((30, 1), (15001, 500)));
+        assert!(!super::rates_within_1ppm((60, 1), (60000, 1001)));
+        assert!(!super::rates_within_1ppm((60, 1), (119, 2)));
+        // Zero numerator or denominator is rejected.
+        assert!(!super::rates_within_1ppm((0, 1), (30, 1)));
+        assert!(!super::rates_within_1ppm((30, 0), (30, 1)));
     }
 }

@@ -226,7 +226,7 @@ enum Commands {
         /// (vertical stack, matches `--replay` and `ffmpeg vstack`), `hstack`
         /// (horizontal stack / side-by-side), or `ROWSxCOLS` (e.g. `2x1`, `1x2`,
         /// `2x2`, row-major camera order).
-        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset")]
+        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset_ms")]
         input_layout: Option<stitch::input::InputLayout>,
 
         #[command(flatten)]
@@ -427,15 +427,17 @@ enum Commands {
         #[arg(long, requires = "panorama_arc")]
         panorama_vertical_fov: Option<f64>,
 
-        /// Frame offset for temporal sync between cameras.
-        /// Positive: skip N right frames (right started first).
-        /// Negative: skip N left frames (left started first).
+        /// Temporal offset in milliseconds for syncing cameras.
+        /// Positive: skip right leading media (right started first).
+        /// Negative: skip left leading media (left started first).
         #[arg(
-            long,
+            id = "sync_offset_ms",
+            long = "sync-offset-ms",
+            value_name = "MS",
             allow_hyphen_values = true,
-            value_parser = clap::value_parser!(i64).range(-100_000..=100_000)
+            value_parser = parse_sync_offset_ms
         )]
-        sync_offset: Option<i64>,
+        sync_offset_us: Option<i64>,
 
         /// Path to a YOLO ONNX model for ball detection and auto-panning.
         /// When provided, enables automatic camera direction that follows the ball.
@@ -555,7 +557,7 @@ enum Commands {
 
         /// Frame-packed tile layout for a single stacked input file (`vstack`,
         /// `hstack`, or `ROWSxCOLS`, row-major camera order).
-        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset")]
+        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset_ms")]
         input_layout: Option<stitch::input::InputLayout>,
 
         /// Path to the calibration JSON file.
@@ -570,15 +572,17 @@ enum Commands {
         #[arg(long, default_value_t = 720)]
         height: u32,
 
-        /// Frame offset to sync left/right videos.
-        /// Positive: skip N right frames (right started first).
-        /// Negative: skip N left frames (left started first).
+        /// Temporal offset in milliseconds to sync left/right videos.
+        /// Positive: skip right leading media (right started first).
+        /// Negative: skip left leading media (left started first).
         #[arg(
-            long,
+            id = "sync_offset_ms",
+            long = "sync-offset-ms",
+            value_name = "MS",
             allow_hyphen_values = true,
-            value_parser = clap::value_parser!(i64).range(-100_000..=100_000)
+            value_parser = parse_sync_offset_ms
         )]
-        sync_offset: Option<i64>,
+        sync_offset_us: Option<i64>,
 
         /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
         /// Overrides the calibration's saved value; when omitted, the calibration decides.
@@ -851,6 +855,11 @@ fn parse_blend(s: &str) -> Result<f32, String> {
     } else {
         Err(format!("{v} is not in 0.0..=0.5"))
     }
+}
+
+/// Parse a signed synchronization offset in milliseconds into integer microseconds.
+pub(crate) fn parse_sync_offset_ms(s: &str) -> Result<i64, String> {
+    reco_core::calibration::FrameSync::parse_offset_ms(s).map_err(|e| e.to_string())
 }
 
 /// Parse and validate seam offset to [-SEAM_OFFSET_RANGE, SEAM_OFFSET_RANGE].
@@ -1140,7 +1149,7 @@ fn main() -> anyhow::Result<()> {
             panini_d,
             panorama_arc,
             panorama_vertical_fov,
-            sync_offset,
+            sync_offset_us,
             model,
             detection_interval,
             lookahead,
@@ -1207,7 +1216,7 @@ fn main() -> anyhow::Result<()> {
                     color_preset,
                     color_match,
                     quality: &quality,
-                    sync_offset,
+                    sync_offset_us,
                     model_path: model.as_deref(),
                     detection_interval,
                     lookahead,
@@ -1237,7 +1246,7 @@ fn main() -> anyhow::Result<()> {
             calibration,
             width,
             height,
-            sync_offset,
+            sync_offset_us,
             blend,
             rig_tilt,
             color_preset,
@@ -1257,7 +1266,7 @@ fn main() -> anyhow::Result<()> {
                     calibration_path: &calibration,
                     width,
                     height,
-                    sync_offset,
+                    sync_offset_us,
                     blend_width: blend,
                     rig_tilt_degrees: rig_tilt,
                     color_preset,
@@ -1717,20 +1726,31 @@ mod tests {
     }
 
     #[test]
-    fn sync_offset_enforces_range_bounds() {
+    fn sync_offset_ms_enforces_range_bounds() {
         for cmd in ["stitch", "preview"] {
             let base = ["reco", cmd, "left.mp4", "right.mp4", "-c", "match.json"];
-            for bad in ["999999", "100001", "-100001"] {
+            for bad in ["3600001", "-3600001", "NaN", "inf", "abc"] {
                 assert!(
-                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset", bad])).is_err(),
-                    "expected {cmd} --sync-offset {bad} to be rejected"
+                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset-ms", bad])).is_err(),
+                    "expected {cmd} --sync-offset-ms {bad} to be rejected"
                 );
             }
-            for good in ["-100000", "0", "100000"] {
-                assert!(
-                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset", good])).is_ok(),
-                    "expected {cmd} --sync-offset {good} to be accepted"
-                );
+            for (raw, expected_us) in [
+                ("-3600000", -3_600_000_000),
+                ("-16.667", -16_667),
+                ("1024.9995", 1_025_000),
+                ("0", 0),
+                ("250.5", 250_500),
+                ("3600000", 3_600_000_000),
+            ] {
+                let parsed =
+                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset-ms", raw])).unwrap();
+                let actual = match parsed.command {
+                    Commands::Stitch { sync_offset_us, .. }
+                    | Commands::Preview { sync_offset_us, .. } => sync_offset_us,
+                    _ => panic!("wrong command"),
+                };
+                assert_eq!(actual, Some(expected_us), "{cmd} --sync-offset-ms {raw}");
             }
         }
     }

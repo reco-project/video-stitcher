@@ -553,6 +553,26 @@ fn build_bug_report_with_log_path(
     report
 }
 
+/// Format a signed microsecond sync offset as a trimmed decimal millisecond string
+/// that round-trips losslessly through [`parse_sync_offset_ms`].
+fn format_sync_offset_ms(offset_us: i64) -> String {
+    let sign = if offset_us < 0 { "-" } else { "" };
+    let abs = offset_us.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let frac_str = format!("{frac:03}");
+        format!("{sign}{whole}.{}", frac_str.trim_end_matches('0'))
+    }
+}
+
+/// Parse a signed millisecond sync offset string into validated integer microseconds.
+fn parse_sync_offset_ms(raw: &str) -> Result<i64, String> {
+    reco_core::calibration::FrameSync::parse_offset_ms(raw).map_err(|e| e.to_string())
+}
+
 /// Strictly monotonic wall-clock presentation timestamp generator for quick recording.
 struct RecordingClock {
     start: Instant,
@@ -1249,7 +1269,7 @@ impl AppState {
         app.set_blend_width(cal.projection.blend_width());
         app.set_seam_offset(cal.projection.seam_offset());
         app.set_lens_correction_amount(cal.lenses[0].correction);
-        app.set_sync_offset(cal.sync_offset as i32);
+        app.set_sync_offset_ms(format_sync_offset_ms(cal.sync_offset_us).into());
         let has_seam = cal.projection.has_seam();
         let stream_count = cal.projection.camera_count();
         let has_lens = cal.projection.camera_rig().is_some();
@@ -2025,12 +2045,21 @@ impl AppState {
         installed || yaw_changed || pitch_changed || fov_changed
     }
 
-    fn set_sync_offset(&mut self, app: &RecoApp, frames: i32) -> bool {
+    fn set_sync_offset_ms(&mut self, app: &RecoApp, raw: &str) -> bool {
         if self.playback.is_live() {
             self.sync_calibration_controls(app);
             return false;
         }
-        let offset = i64::from(frames);
+        let offset_us = match parse_sync_offset_ms(raw) {
+            Ok(us) => us,
+            Err(error) => {
+                self.sync_calibration_controls(app);
+                self.toasts
+                    .push(Severity::Error, "Invalid sync offset", error);
+                self.sync_toasts(app);
+                return false;
+            }
+        };
         let mut playback = None;
         if let Some(inputs) = self
             .calibration
@@ -2042,7 +2071,7 @@ impl AppState {
             let drift_ppm = self.calibration.as_ref().map_or(0.0, |c| c.sync_drift_ppm);
             let mut candidate = Playback::new();
             let result = (|| -> Result<(), String> {
-                let sync = reco_core::calibration::FrameSync::new(offset, drift_ppm)
+                let sync = reco_core::calibration::FrameSync::new(offset_us, drift_ppm)
                     .map_err(|error| error.to_string())?;
                 candidate
                     .open(
@@ -2073,7 +2102,7 @@ impl AppState {
             }
             playback = Some(candidate);
         }
-        if !self.edit_calibration(app, |cal| cal.sync_offset = offset) {
+        if !self.edit_calibration(app, |cal| cal.sync_offset_us = offset_us) {
             return false;
         }
         if let Some(playback) = playback {
@@ -3380,13 +3409,16 @@ fn main() -> anyhow::Result<()> {
         let cal_frames = app.get_calibration_frames() as usize;
         let skip_end = app.get_cal_skip_end_secs() as f64;
         let input = app.get_calibration_offset_input();
-        let sync_offset = if input.trim().is_empty() {
+        let sync_offset_us = if input.trim().is_empty() {
             None
-        } else if let Ok(offset) = input.trim().parse::<i64>() {
-            Some(offset)
         } else {
-            app.set_status_text("Enter a whole number for the synchronization offset.".into());
-            return;
+            match parse_sync_offset_ms(&input) {
+                Ok(offset_us) => Some(offset_us),
+                Err(error) => {
+                    app.set_status_text(error.into());
+                    return;
+                }
+            }
         };
         app.set_calibrating(true);
         app.set_calibration_needs_review(false);
@@ -3447,7 +3479,7 @@ fn main() -> anyhow::Result<()> {
                     config: Some(config),
                     left_params: existing_left_params,
                     right_params: existing_right_params,
-                    sync_offset,
+                    sync_offset_us,
                     ..Default::default()
                 },
                 &mut |progress| {
@@ -3645,11 +3677,13 @@ fn main() -> anyhow::Result<()> {
 
     let state_ref = Rc::clone(&state);
     let app_weak = app.as_weak();
-    app.on_changed_sync_offset(move |frames| {
+    app.on_changed_sync_offset_ms(move |raw| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        state_ref.borrow_mut().set_sync_offset(&app, frames);
+        state_ref
+            .borrow_mut()
+            .set_sync_offset_ms(&app, raw.as_str());
     });
 
     let state_ref = Rc::clone(&state);
@@ -5300,8 +5334,12 @@ fn update_preview_ui(
                         .as_ref()
                         .map(|_| "D3D11VA/NVDEC/VT")
                         .unwrap_or("unknown");
-                    let sync = s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0);
-                    t.source_info(w, h, fps, decoder, sync);
+                    let sync_us = s
+                        .calibration
+                        .as_ref()
+                        .map(|c| c.sync_offset_us)
+                        .unwrap_or(0);
+                    t.source_info(w, h, fps, decoder, sync_us);
                 }
             }
         }

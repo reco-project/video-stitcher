@@ -40,7 +40,7 @@ fn sample_stereo_project() -> Project {
                 },
                 calibration: None,
                 sync: Some(PeriodSync {
-                    offset: -14,
+                    offset_us: -466_667,
                     drift_ppm: 12.5,
                 }),
                 audio: Some(PeriodAudio::Camera { index: 0 }),
@@ -116,7 +116,7 @@ fn project_roundtrip_atomic_save_queries_and_resolution() {
         p1.calibration.as_deref(),
         Some(dir.path().join("rig_calibration.json").as_path())
     );
-    assert_eq!(p1.sync(), Some(FrameSync::new(-14, 12.5).unwrap()));
+    assert_eq!(p1.sync(), Some(FrameSync::new(-466_667, 12.5).unwrap()));
     assert!(matches!(p1.audio, AudioMode::CopyFrom(0)));
     assert_eq!(
         p1.source,
@@ -134,7 +134,7 @@ fn project_roundtrip_atomic_save_queries_and_resolution() {
             .unwrap(),
         ])
         .unwrap()
-        .with_frame_sync(FrameSync::new(-14, 12.5).unwrap())
+        .with_frame_sync(FrameSync::new(-466_667, 12.5).unwrap())
         .unwrap()
     );
     assert_eq!(p1.clips.len(), 2);
@@ -221,23 +221,30 @@ fn period_audio_external_serde_resolution_and_validation() {
 
 #[test]
 fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
-    // Future schema version with unknown v2 fields reports UnsupportedSchemaVersion cleanly.
-    let future_json = r#"{"schema_version": 99, "future_field": true, "periods": []}"#;
-    assert!(matches!(
-        Project::from_json(future_json),
-        Err(ProjectIoError::Invalid(
-            ProjectError::UnsupportedSchemaVersion { found: 99 }
-        ))
-    ));
+    // Legacy v1 and future v99 schema versions report UnsupportedSchemaVersion cleanly.
+    for (found, raw) in [
+        (1, r#"{"schema_version": 1, "periods": []}"#),
+        (
+            99,
+            r#"{"schema_version": 99, "future_field": true, "periods": []}"#,
+        ),
+    ] {
+        assert!(matches!(
+            Project::from_json(raw),
+            Err(ProjectIoError::Invalid(
+                ProjectError::UnsupportedSchemaVersion { found: f }
+            )) if f == found
+        ));
+    }
 
     // Unknown fields rejected at project, period, source, sync, audio, and clip levels.
     for bad_json in [
-        r#"{"schema_version":1,"extra":1,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]}}]}"#,
-        r#"{"schema_version":1,"periods":[{"id":"p1","extra":1,"source":{"type":"cameras","cameras":[["a.mp4"]]}}]}"#,
-        r#"{"schema_version":1,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]],"extra":1}}]}"#,
-        r#"{"schema_version":1,"periods":[{"id":"p1","source":{"type":"stacked","path":"s.mkv","rows":2,"cols":1,"camera_count":2,"extra":1}}]}"#,
-        r#"{"schema_version":1,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]},"audio":{"type":"none","extra":1}}]}"#,
-        r#"{"schema_version":1,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]},"clips":[{"start_secs":0.0,"extra":1}]}]}"#,
+        r#"{"schema_version":2,"extra":1,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]}}]}"#,
+        r#"{"schema_version":2,"periods":[{"id":"p1","extra":1,"source":{"type":"cameras","cameras":[["a.mp4"]]}}]}"#,
+        r#"{"schema_version":2,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]],"extra":1}}]}"#,
+        r#"{"schema_version":2,"periods":[{"id":"p1","source":{"type":"stacked","path":"s.mkv","rows":2,"cols":1,"camera_count":2,"extra":1}}]}"#,
+        r#"{"schema_version":2,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]},"audio":{"type":"none","extra":1}}]}"#,
+        r#"{"schema_version":2,"periods":[{"id":"p1","source":{"type":"cameras","cameras":[["a.mp4"]]},"clips":[{"start_secs":0.0,"extra":1}]}]}"#,
     ] {
         assert!(
             matches!(Project::from_json(bad_json), Err(ProjectIoError::Parse(_))),
@@ -309,7 +316,7 @@ fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
 
     // Stacked source rejects sync and audio index > 0.
     let mut stacked_sync = base.clone();
-    stacked_sync.periods[1].sync = Some(PeriodSync::with_offset(0));
+    stacked_sync.periods[1].sync = Some(PeriodSync::with_offset_us(0));
     assert!(matches!(
         stacked_sync.validate(),
         Err(ProjectError::InvalidSync { .. })
@@ -331,7 +338,7 @@ fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
             cameras: vec![vec!["pano.mp4".into()]],
         },
         calibration: None,
-        sync: Some(PeriodSync::with_offset(0)),
+        sync: Some(PeriodSync::with_offset_us(0)),
         audio: None,
         clips: Vec::new(),
     }]);
@@ -348,13 +355,17 @@ fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
 
     // Sync offset/drift bounds and invalid clip range.
     let mut bad_sync = base.clone();
-    bad_sync.periods[0].sync = Some(PeriodSync::with_offset(200_000));
-    assert!(matches!(
-        bad_sync.validate(),
-        Err(ProjectError::InvalidSync { .. })
+    bad_sync.periods[0].sync = Some(PeriodSync::with_offset_us(
+        reco_core::calibration::MAX_SYNC_OFFSET_US + 1,
     ));
+    let err = bad_sync.validate().unwrap_err();
+    assert!(
+        matches!(err, ProjectError::InvalidSync { .. })
+            && err.to_string().contains("sync_offset_us"),
+        "expected sync_offset_us bound message, got {err}"
+    );
     bad_sync.periods[0].sync = Some(PeriodSync {
-        offset: 0,
+        offset_us: 0,
         drift_ppm: f64::NAN,
     });
     assert!(matches!(

@@ -220,7 +220,7 @@ pub(crate) fn resolve_audio_cleanup(
 #[group(skip)]
 pub(crate) struct LiveInputArgs {
     /// RTSP output cadence, e.g. 30 or 30000/1001. Required for RTSP input.
-    #[arg(long, value_parser = reco_io::source::parse_fps_rational, requires = "rtsp_offsets_us", conflicts_with_all = ["start_time", "end_time", "sync_offset"])]
+    #[arg(long, value_parser = reco_io::source::parse_fps_rational, requires = "rtsp_offsets_us", conflicts_with_all = ["start_time", "end_time", "sync_offset_ms"])]
     rtsp_fps: Option<(u32, u32)>,
 
     /// One media timestamp offset per input, comma-separated in microseconds. Zero assumes an already shared timestamp origin; arrival order cannot synchronize cameras.
@@ -774,7 +774,7 @@ mod tests {
         };
         assert_eq!(live_input.rtsp_fps, Some((30000, 1001)));
         assert_eq!(live_input.rtsp_offsets_us, [0, -7_000_000]);
-        for option in ["--start-time", "--end-time", "--sync-offset"] {
+        for option in ["--start-time", "--end-time", "--sync-offset-ms"] {
             assert!(
                 crate::Cli::try_parse_from(base.into_iter().chain(complete).chain([option, "0"]))
                     .is_err(),
@@ -830,7 +830,7 @@ mod tests {
         let rtsp = vec!["rtsp://127.0.0.1/live".to_string()];
         assert!(build_file_or_stacked_spec(&rtsp, Some(InputLayout::VStack), 2).is_err());
 
-        // CLI rejects --input-layout combined with --sync-offset.
+        // CLI rejects --input-layout combined with --sync-offset-ms.
         let parsed = crate::Cli::try_parse_from([
             "reco",
             "stitch",
@@ -854,7 +854,7 @@ mod tests {
                 "cal.json",
                 "--input-layout",
                 "vstack",
-                "--sync-offset",
+                "--sync-offset-ms",
                 "0",
             ])
             .is_err()

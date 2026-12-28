@@ -11,7 +11,7 @@ Reco works with any fixed camera rig that produces FFmpeg-decodable video or RTS
 
 ## Projections
 
-Calibration files use Schema v3 (`schema_version: 3`) and support four S² input surfaces, each renderable through any `SphericalMap` (`Perspective`, `Panini`, `Equirectangular`, or `Cylinder`):
+Calibration files use Schema v4 (`schema_version: 4`) and support four S² input surfaces, each renderable through any `SphericalMap` (`Perspective`, `Panini`, `Equirectangular`, or `Cylinder`):
 
 | Projection | Cameras | Purpose |
 | --- | --- | --- |
@@ -38,12 +38,12 @@ Non-KB4 lens models (such as 6-coefficient `insta360`, `opencv_standard`, or Son
 
 ## Temporal Sync & Verification
 
-When no manual `--sync-offset` is provided, calibration synchronizes cameras in this order:
+When no manual `--sync-offset-ms` is provided, calibration synchronizes cameras in this order:
 
-1. **Multi-probe audio sync (bandpass GCC-PHAT-β)** — Locks the global offset on a wide initial window (up to 60 s) using 300–5000 Hz bandpass GCC-PHAT-β (`β = 0.8`) with parabolic sub-sample interpolation, split-half verification, and video-relative audio track PTS alignment. On longer shared overlaps, pre-aligned 15 s drift probes estimate relative clock drift (`offset_0 + drift_ppm * 1e-6 * t`, in ppm) and persist `sync_drift_ppm` alongside `sync_offset` in the calibration document; calibration frame sampling, file decoding, playback, and stitching apply exact integer frame slips on camera 1 via `FrameSync` while keeping camera 0 as the unslipped reference timeline.
+1. **Multi-probe audio sync (bandpass GCC-PHAT-β)** — Locks the global offset on a wide initial window (up to 60 s) using 300–5000 Hz bandpass GCC-PHAT-β (`β = 0.8`) with parabolic sub-sample interpolation, split-half verification, and video-relative audio track PTS alignment. On longer shared overlaps, pre-aligned 15 s drift probes estimate relative clock drift (`offset_0 + drift_ppm * 1e-6 * t`, in ppm) and persist `sync_drift_ppm` alongside `sync_offset_us` in the calibration document; calibration frame sampling, file decoding, playback, and stitching apply exact integer rational pairing and drift slips on camera 1 via `PairingSchedule` while keeping camera 0 as the unslipped reference timeline.
 2. **Native IMU (gyroscope) FFT cross-correlation** — Falls back to overlap-normalized Pearson correlation of embedded native gyroscope magnitudes when audio is absent or uncorrelatable, rejecting ambiguous or periodic traces.
-3. **Manual offset** — If neither signal is usable, Reco requests an explicit `--sync-offset <frames>` (right frame minus left frame; `0` if pre-synced).
+3. **Manual offset** — If neither signal is usable, Reco requests an explicit `--sync-offset-ms <ms>` (positive skips right leading media, negative skips left; `0` if pre-synced).
 
-Accelerometer gravity leveling (`tilt` and `roll`) is decoupled from temporal sync and runs even when `--sync-offset` is supplied, gated by cross-camera consistency in rig space (`crates/reco-calibrate/src/telemetry.rs`, `crates/reco-calibrate/src/pipeline.rs`).
+Accelerometer gravity leveling (`tilt` and `roll`) is decoupled from temporal sync and runs even when `--sync-offset-ms` is supplied, gated by cross-camera consistency in rig space (`crates/reco-calibrate/src/telemetry.rs`, `crates/reco-calibrate/src/pipeline.rs`).
 
 Every calibration fits on the first synchronized frame pair (retrying once on the second pair if `>= 3` pairs exist and the first pair fails) and independently verifies overlap accuracy across the remaining held-out frames (upper, middle, and lower vertical bands). Unconfirmed fits are saved as `<output>.review.json` for visual inspection rather than silently overwriting a good calibration.

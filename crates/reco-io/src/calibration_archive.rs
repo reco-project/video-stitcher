@@ -309,7 +309,7 @@ mod tests {
         v1.projection.camera_rig_mut().unwrap().blend_width_rad = 0.11;
         v1.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.1;
         v1.framing.roll = 0.01;
-        v1.sync_offset = -12;
+        v1.sync_offset_us = -400_000;
         v1.sync_drift_ppm = -37.7;
         v1.field_corners = Some(FieldCorners {
             corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
@@ -334,7 +334,7 @@ mod tests {
 
         let mut v2 = v1.clone();
         v2.framing.roll = 0.02;
-        v2.sync_offset = 3;
+        v2.sync_offset_us = 100_000;
         v2.sync_drift_ppm = 12.5;
         let m2 = meta("2026-05-02T11:00:00Z", Some("lens-b"), &["l2.mp4"]);
         save_with_archive(&v2, &path, m2.clone()).unwrap();
@@ -404,7 +404,7 @@ mod tests {
         let total = MAX_ARCHIVE_ENTRIES + 5;
         for step in 0..total {
             let mut c = valid_cal();
-            c.sync_offset = step as i64;
+            c.sync_offset_us = step as i64 * 1_000;
             save_with_archive(
                 &c,
                 &capped,
@@ -415,12 +415,12 @@ mod tests {
         let c_loaded = Calibration::from_file(&capped).unwrap();
         assert_eq!(c_loaded.archive.len(), MAX_ARCHIVE_ENTRIES);
         assert_eq!(
-            c_loaded.archive.first().unwrap().sync_offset,
-            (total - 1 - MAX_ARCHIVE_ENTRIES) as i64
+            c_loaded.archive.first().unwrap().sync_offset_us,
+            (total - 1 - MAX_ARCHIVE_ENTRIES) as i64 * 1_000
         );
         assert_eq!(
-            c_loaded.archive.last().unwrap().sync_offset,
-            (total - 2) as i64
+            c_loaded.archive.last().unwrap().sync_offset_us,
+            (total - 2) as i64 * 1_000
         );
 
         // 4. Invalid calibration leaves existing file intact; corrupt JSON overwritten; directory fails cleanly.
@@ -443,7 +443,8 @@ mod tests {
         );
 
         let incompat = dir.path().join("legacy_field_roi.json");
-        let legacy_json = r#"{"schema_version":3,"field_roi":null,"archive":[{"sync_offset":5}]}"#;
+        let legacy_json =
+            r#"{"schema_version":4,"field_roi":null,"archive":[{"sync_offset_us":5000}]}"#;
         std::fs::write(&incompat, legacy_json).unwrap();
         let replaced =
             save_with_archive(&valid_cal(), &incompat, metadata_now(None, vec![])).unwrap();

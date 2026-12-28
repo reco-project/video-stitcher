@@ -262,7 +262,7 @@ fn job_lookahead_file_only_guards_and_stall_finalization() {
         },
         crate::StitchConfig {
             cpu_stitch: true,
-            sync_offset: Some(0),
+            sync_offset_us: Some(0),
             ..Default::default()
         },
         crate::StitchConfig {

@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use reco_core::calibration::{CalibrationError, FrameSync, MAX_SYNC_DRIFT_PPM};
+use reco_core::calibration::{CalibrationError, FrameSync};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,16 +31,13 @@ use crate::source::{FileInput, SourceSpec, SourceSpecError};
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 
 /// Current [`Project`] manifest schema version.
-pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 
 /// Conventional filename for a project manifest stored alongside media.
 pub const DEFAULT_PROJECT_FILENAME: &str = "reco-project.json";
 
 /// Maximum accepted project manifest size in bytes (1 MiB, matching calibration files).
 const MAX_PROJECT_FILE_SIZE: u64 = 1_048_576;
-
-/// Symmetric frame bound matching `reco_core::calibration::Calibration`.
-const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
 
 /// Maximum UTF-8 byte length for period identifiers and group slugs.
 const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -264,36 +261,29 @@ impl PeriodSource {
     }
 }
 
-/// Per-period stereo frame synchronization override.
+/// Per-period stereo temporal synchronization override.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeriodSync {
-    /// Initial stereo frame offset (positive skips right camera leading frames).
-    pub offset: i64,
+    /// Initial stereo temporal offset in microseconds (positive skips right camera leading media).
+    pub offset_us: i64,
     /// Relative inter-camera clock drift in ppm (camera 1 relative to camera 0).
     #[serde(default)]
     pub drift_ppm: f64,
 }
 
 impl PeriodSync {
-    /// Construct a constant-offset sync override with zero clock drift.
-    pub const fn with_offset(offset: i64) -> Self {
+    /// Construct a constant-offset sync override in microseconds with zero clock drift.
+    pub const fn with_offset_us(offset_us: i64) -> Self {
         Self {
-            offset,
+            offset_us,
             drift_ppm: 0.0,
         }
     }
 
     /// Convert to a validated [`FrameSync`], enforcing the same bounds as `Calibration`.
     pub fn to_frame_sync(self) -> Result<FrameSync, CalibrationError> {
-        if !(-MAX_SYNC_OFFSET_FRAMES..=MAX_SYNC_OFFSET_FRAMES).contains(&self.offset) {
-            return Err(CalibrationError::SyncOffsetOutOfRange {
-                value: self.offset,
-                min: -MAX_SYNC_OFFSET_FRAMES,
-                max: MAX_SYNC_OFFSET_FRAMES,
-            });
-        }
-        FrameSync::new(self.offset, self.drift_ppm)
+        FrameSync::new(self.offset_us, self.drift_ppm)
     }
 }
 
@@ -947,13 +937,7 @@ fn validate_period_sync(
             source.camera_count()
         )));
     }
-    sync.to_frame_sync().map_err(|e| match e {
-        CalibrationError::OutOfRange { field, value, .. } => err(format!(
-            "{field} must be in [{}, {}], got {value}",
-            -MAX_SYNC_DRIFT_PPM, MAX_SYNC_DRIFT_PPM
-        )),
-        other => err(other.to_string()),
-    })?;
+    sync.to_frame_sync().map_err(|e| err(e.to_string()))?;
     Ok(())
 }
 

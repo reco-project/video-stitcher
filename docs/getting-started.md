@@ -62,7 +62,7 @@ Pass two overlapping videos from your fixed stereo rig. Reco automatically synch
 ./target/release/reco calibrate left.mp4 right.mp4 -o match.json
 ```
 
-If automatic sync cannot determine the timing offset, pass `--sync-offset <frames>` (`0` if already synced). You can reuse `match.json` for every future match recorded on the same rig.
+If automatic sync cannot determine the timing offset, pass `--sync-offset-ms <ms>` (`0` if already synced). You can reuse `match.json` for every future match recorded on the same rig.
 
 ### 2. Preview interactively
 

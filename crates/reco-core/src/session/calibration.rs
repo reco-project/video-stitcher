@@ -159,7 +159,7 @@ impl Session {
         let coverage_unchanged = same_coverage_geometry(current, &calibration);
         let tracking_unchanged = coverage_unchanged
             && current.schema_version == calibration.schema_version
-            && current.sync_offset == calibration.sync_offset
+            && current.sync_offset_us == calibration.sync_offset_us
             && current.sync_drift_ppm == calibration.sync_drift_ppm
             && current.field_corners == calibration.field_corners
             && (self.detection_filter.is_none() || current.same_parameters(&calibration));

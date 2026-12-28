@@ -1300,6 +1300,7 @@ fn extract_audio_window_handles_boundary_lead_overrun_and_delayed_endpoint_cap()
         width: 64,
         height: 64,
         fps: 30.0,
+        fps_rational: (30, 1),
         total_frames: 36_092,
         segments: vec![
             calibration_io::SegmentProbe {
