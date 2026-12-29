@@ -1447,6 +1447,7 @@ mod tests {
         if gpu.is_software_adapter() {
             assert!(!gpu.supports_zero_copy());
             assert_eq!(dxgi_adapter_index_for_luid(dx12_luid).unwrap(), None);
+            assert_eq!(gpu.dxgi_adapter_index(), None);
             assert!(D3d11StagingPool::new(&gpu, &[(64, 64)], 1, &[GpuPixelFormat::Nv12]).is_err());
             return;
         }
@@ -1454,6 +1455,7 @@ mod tests {
         let index = dxgi_adapter_index_for_luid(dx12_luid)
             .expect("DXGI enumeration")
             .expect("hardware DXGI adapter matching DX12 LUID");
+        assert_eq!(gpu.dxgi_adapter_index(), Some(index));
         assert_eq!(
             dxgi_adapter_index_for_luid(AdapterLuid::new(i32::MAX, u32::MAX))
                 .expect("DXGI enumeration for bogus LUID"),

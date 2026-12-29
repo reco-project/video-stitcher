@@ -30,9 +30,6 @@ int trt_cuda_malloc(void** ptr, size_t size);
 void trt_cuda_free(void* ptr);
 int trt_cuda_memset(void* ptr, int value, size_t size, void* stream);
 int trt_cuda_memcpy_d2h(void* dst, const void* src, size_t size, void* stream);
-int trt_cuda_stream_create(void** stream);
-void trt_cuda_stream_destroy(void* stream);
-int trt_cuda_stream_synchronize(void* stream);
 
 // Cleanup
 void trt_destroy_context(void* ctx);

@@ -47,9 +47,6 @@ unsafe extern "C" {
         size: usize,
         stream: *mut c_void,
     ) -> i32;
-    pub fn trt_cuda_stream_create(stream: *mut *mut c_void) -> i32;
-    pub fn trt_cuda_stream_destroy(stream: *mut c_void);
-    pub fn trt_cuda_stream_synchronize(stream: *mut c_void) -> i32;
 
     // Cleanup
     pub fn trt_destroy_context(ctx: *mut c_void);

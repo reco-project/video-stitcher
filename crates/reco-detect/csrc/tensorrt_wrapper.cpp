@@ -151,22 +151,6 @@ int trt_cuda_memcpy_d2h(void* dst, const void* src, size_t size, void* stream) {
     return (err == cudaSuccess) ? 0 : static_cast<int>(err);
 }
 
-int trt_cuda_stream_create(void** stream) {
-    cudaStream_t s = nullptr;
-    cudaError_t err = cudaStreamCreate(&s);
-    *stream = static_cast<void*>(s);
-    return (err == cudaSuccess) ? 0 : static_cast<int>(err);
-}
-
-void trt_cuda_stream_destroy(void* stream) {
-    cudaStreamDestroy(static_cast<cudaStream_t>(stream));
-}
-
-int trt_cuda_stream_synchronize(void* stream) {
-    cudaError_t err = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
-    return (err == cudaSuccess) ? 0 : static_cast<int>(err);
-}
-
 void trt_destroy_context(void* ctx) {
     auto* c = static_cast<nvinfer1::IExecutionContext*>(ctx);
 #if NV_TENSORRT_MAJOR >= 10

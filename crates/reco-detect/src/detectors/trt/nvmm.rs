@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use super::{InputLayout, Result};
-use reco_interop::cuda::{CUdeviceptr, cuda_ensure_context, cuda_memset_d8};
+use reco_interop::cuda::{CUdeviceptr, CudaContextGuard, cuda_memset_d8};
 
 // Values verified via offsetof()/printf on Jetson Orin Nano, JetPack 6.
 
@@ -181,7 +181,7 @@ impl NvmmPreprocessor {
         if size == 0 || size > reco_core::calibration::MAX_DIM {
             return Err("invalid NVMM model dimensions".into());
         }
-        cuda_ensure_context()?;
+        let _ctx = CudaContextGuard::push_primary()?;
         let params = NvBufSurfaceCreateParams {
             gpu_id: 0,
             width: size,
@@ -241,7 +241,7 @@ impl NvmmPreprocessor {
         if source.is_null() {
             return Err("NVMM source surface is null".into());
         }
-        cuda_ensure_context()?;
+        let _ctx = CudaContextGuard::push_primary()?;
         let rect = NvBufSurfTransformRect {
             top: layout.letterbox.pad_y,
             left: layout.letterbox.pad_x,
@@ -282,10 +282,13 @@ impl NvmmPreprocessor {
 impl Drop for NvmmPreprocessor {
     fn drop(&mut self) {
         // Match CUDA allocation context even if the detector moved between threads.
-        if let Err(error) = cuda_ensure_context() {
-            log::error!("NVMM surface cleanup context: {error}");
-            return;
-        }
+        let _ctx = match CudaContextGuard::push_primary() {
+            Ok(guard) => guard,
+            Err(error) => {
+                log::error!("NVMM surface cleanup context: {error}");
+                return;
+            }
+        };
         let status = unsafe { (self.functions.destroy)(self.surface) };
         if status != 0 {
             log::error!("NvBufSurfaceDestroy failed: {status}");

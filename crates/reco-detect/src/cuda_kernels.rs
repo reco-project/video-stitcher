@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use reco_interop::cuda::{CUdeviceptr, CudaInteropError, CudaKernel};
+use reco_interop::cuda::{CUdeviceptr, CudaInteropError, CudaKernel, CudaStream};
 
 const CUDA_ERROR_INVALID_VALUE: i32 = 1;
 
@@ -116,12 +116,7 @@ fn get_p010_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
         })
 }
 
-/// Convert a CUDA P010 plane to tightly packed 8-bit samples, discarding the low byte of each 16-bit sample.
-///
-/// `width` counts individual samples, including both components of interleaved UV. `src_pitch` is in bytes and must be even and at least `width * 2`. Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
-///
-/// `src` must reference a 16-bit-aligned device allocation covering all strided rows; `dst` must reference a separate device allocation of at least `width * height` bytes. Conversion finishes before returning, so the result can be used on another CUDA stream.
-pub(crate) fn p010_plane_to_nv12(
+fn validate_p010_layout(
     src: CUdeviceptr,
     src_pitch: usize,
     dst: CUdeviceptr,
@@ -148,7 +143,23 @@ pub(crate) fn p010_plane_to_nv12(
             code: CUDA_ERROR_INVALID_VALUE,
         });
     }
-    reco_interop::cuda::cuda_ensure_context()?;
+    Ok(())
+}
+
+/// Convert a CUDA P010 plane to tightly packed 8-bit samples, discarding the low byte of each 16-bit sample.
+///
+/// `width` counts individual samples, including both components of interleaved UV. `src_pitch` is in bytes and must be even and at least `width * 2`. Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
+///
+/// `src` must reference a 16-bit-aligned device allocation covering all strided rows; `dst` must reference a separate device allocation of at least `width * height` bytes. Launches asynchronously on `stream`; callers must synchronize `stream` before reading `dst` from the host or another stream.
+pub(crate) fn p010_plane_to_nv12(
+    src: CUdeviceptr,
+    src_pitch: usize,
+    dst: CUdeviceptr,
+    width: u32,
+    height: u32,
+    stream: &CudaStream,
+) -> Result<(), CudaInteropError> {
+    validate_p010_layout(src, src_pitch, dst, width, height)?;
     let kernel = get_p010_kernel()?;
     let block = (128, 2, 1); // Matches the PTX entry's required block dimensions.
     let grid = (width.div_ceil(block.0), height.div_ceil(block.1), 1);
@@ -166,9 +177,8 @@ pub(crate) fn p010_plane_to_nv12(
     ];
     // SAFETY: Argument types/order match the PTX entry point. Bounds checks guard partial blocks.
     unsafe {
-        kernel.launch(grid, block, 0, &mut args)?;
+        kernel.launch_on_stream(stream, grid, block, 0, &mut args)?;
     }
-    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 
@@ -404,23 +414,8 @@ fn get_nv12_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
         })
 }
 
-/// Combined NV12 -> float32 RGB CHW conversion with letterbox placement.
-///
-/// Uses the source range and BT.709 conversion in one fused kernel.
-/// Full-range sources retain their scale; video-range sources expand
-/// luma and chroma before conversion.
-///
-/// Reads NV12 Y + UV planes at `(y_ptr, uv_ptr)` with independent byte strides,
-/// source dimensions `(src_w, src_h)`. Writes float32 CHW into `dst`
-/// with dimensions `(dst_w, dst_h)` and content region offset
-/// `(pad_x, pad_y)` at scale factor `scale`. The rounded content extent uses
-/// nearest sampling. Every padding pixel is written grey (114/255).
-///
-/// Source dimensions must be positive, even, and within [`reco_core::calibration::MAX_DIM`].
-/// Destination dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
-/// Conversion completes before returning.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn nv12_to_rgb_chw(
+fn validate_nv12_layout(
     y_ptr: CUdeviceptr,
     uv_ptr: CUdeviceptr,
     dst: CUdeviceptr,
@@ -433,9 +428,7 @@ pub(crate) fn nv12_to_rgb_chw(
     pad_x: u32,
     pad_y: u32,
     scale: f32,
-    rotation: i32,
-    full_range: bool,
-) -> Result<(), CudaInteropError> {
+) -> Result<(u32, u32), CudaInteropError> {
     let invalid = || CudaInteropError::CudaError {
         function: "nv12_to_rgb_chw",
         code: CUDA_ERROR_INVALID_VALUE,
@@ -470,10 +463,47 @@ pub(crate) fn nv12_to_rgb_chw(
     {
         return Err(invalid());
     }
-    let (mut cw_val, mut ch_val) =
-        letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
+    letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)
+}
 
-    reco_interop::cuda::cuda_ensure_context()?;
+/// Combined NV12 -> float32 RGB CHW conversion with letterbox placement.
+///
+/// Uses the source range and BT.709 conversion in one fused kernel.
+/// Full-range sources retain their scale; video-range sources expand
+/// luma and chroma before conversion.
+///
+/// Reads NV12 Y + UV planes at `(y_ptr, uv_ptr)` with independent byte strides,
+/// source dimensions `(src_w, src_h)`. Writes float32 CHW into `dst`
+/// with dimensions `(dst_w, dst_h)` and content region offset
+/// `(pad_x, pad_y)` at scale factor `scale`. The rounded content extent uses
+/// nearest sampling. Every padding pixel is written grey (114/255).
+///
+/// Source dimensions must be positive, even, and within [`reco_core::calibration::MAX_DIM`].
+/// Destination dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
+/// Launches asynchronously on `stream`; callers must synchronize `stream` before reading `dst`
+/// from the host or another stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nv12_to_rgb_chw(
+    y_ptr: CUdeviceptr,
+    uv_ptr: CUdeviceptr,
+    dst: CUdeviceptr,
+    y_pitch: u32,
+    uv_pitch: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    scale: f32,
+    rotation: i32,
+    full_range: bool,
+    stream: &CudaStream,
+) -> Result<(), CudaInteropError> {
+    let (mut cw_val, mut ch_val) = validate_nv12_layout(
+        y_ptr, uv_ptr, dst, y_pitch, uv_pitch, src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale,
+    )?;
+
     let kernel = get_nv12_kernel()?;
 
     let block = (16u32, 16u32, 1u32);
@@ -515,10 +545,9 @@ pub(crate) fn nv12_to_rgb_chw(
 
     // SAFETY: Argument types/order match the PTX entry point and validated extents bound all memory accesses.
     unsafe {
-        kernel.launch(grid, block, 0, &mut args)?;
+        kernel.launch_on_stream(stream, grid, block, 0, &mut args)?;
     }
 
-    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 
@@ -696,23 +725,9 @@ fn get_rgba_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
         })
 }
 
-/// Combined pitched RGBA u8 (4-channel HWC) -> float32 RGB (3-channel CHW)
-/// conversion with letterbox placement and \[0, 1\] normalization.
-///
-/// Alpha channel is ignored. Every padding pixel outside the rounded content
-/// region is written grey (`114.0/255.0`). Pass `(src_w, src_h) == (dst_w, dst_h)`,
-/// `(pad_x, pad_y) == (0, 0)`, and `scale == 1.0` to normalize an already-letterboxed
-/// surface directly into `dst` without intermediate buffers.
-/// - `src`: RGBA u8, at least `src_pitch * (src_h - 1) + src_w * 4` bytes
-/// - `src_pitch`: row stride in bytes, at least `src_w * 4` and at most `u32::MAX`
-/// - `dst`: float32 CHW, `3 * dst_w * dst_h * 4` bytes
-///
-/// Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
-/// Source and destination must refer to separate valid device allocations.
-/// Conversion completes before returning.
 #[cfg(any(feature = "tensorrt-native", test))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rgba_to_rgb_chw(
+fn validate_rgba_layout(
     src: CUdeviceptr,
     src_pitch: usize,
     dst: CUdeviceptr,
@@ -723,7 +738,7 @@ pub(crate) fn rgba_to_rgb_chw(
     pad_x: u32,
     pad_y: u32,
     scale: f32,
-) -> Result<(), CudaInteropError> {
+) -> Result<(u32, u32), CudaInteropError> {
     let invalid = || CudaInteropError::CudaError {
         function: "rgba_to_rgb_chw",
         code: CUDA_ERROR_INVALID_VALUE,
@@ -750,10 +765,43 @@ pub(crate) fn rgba_to_rgb_chw(
     {
         return Err(invalid());
     }
-    let (mut cw_val, mut ch_val) =
-        letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
+    letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)
+}
 
-    reco_interop::cuda::cuda_ensure_context()?;
+/// Combined pitched RGBA u8 (4-channel HWC) -> float32 RGB (3-channel CHW)
+/// conversion with letterbox placement and \[0, 1\] normalization.
+///
+/// Alpha channel is ignored. Every padding pixel outside the rounded content
+/// region is written grey (`114.0/255.0`). Pass `(src_w, src_h) == (dst_w, dst_h)`,
+/// `(pad_x, pad_y) == (0, 0)`, and `scale == 1.0` to normalize an already-letterboxed
+/// surface directly into `dst` without intermediate buffers.
+/// - `src`: RGBA u8, at least `src_pitch * (src_h - 1) + src_w * 4` bytes
+/// - `src_pitch`: row stride in bytes, at least `src_w * 4` and at most `u32::MAX`
+/// - `dst`: float32 CHW, `3 * dst_w * dst_h * 4` bytes
+///
+/// Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
+/// Source and destination must refer to separate valid device allocations.
+/// Launches asynchronously on `stream`; callers must synchronize `stream` before reading `dst`
+/// from the host or another stream.
+#[cfg(any(feature = "tensorrt-native", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rgba_to_rgb_chw(
+    src: CUdeviceptr,
+    src_pitch: usize,
+    dst: CUdeviceptr,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<(), CudaInteropError> {
+    let (mut cw_val, mut ch_val) = validate_rgba_layout(
+        src, src_pitch, dst, src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale,
+    )?;
+
     let kernel = get_rgba_kernel()?;
 
     let block = (16u32, 16u32, 1u32);
@@ -787,10 +835,9 @@ pub(crate) fn rgba_to_rgb_chw(
 
     // SAFETY: Argument types/order match the PTX entry point and validated extents bound all memory accesses.
     unsafe {
-        kernel.launch(grid, block, 0, &mut args)?;
+        kernel.launch_on_stream(stream, grid, block, 0, &mut args)?;
     }
 
-    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 

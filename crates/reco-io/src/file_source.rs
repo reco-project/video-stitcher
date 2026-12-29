@@ -700,46 +700,21 @@ fn probe_camera_native(
 
 fn resolve_hw_decode_target(
     software: bool,
-    #[cfg(feature = "gpu")]
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    gpu: Option<&reco_core::gpu::GpuContext>,
+    #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
 ) -> crate::ffmpeg::decoder::HwDecodeTarget {
     if software {
         return crate::ffmpeg::decoder::HwDecodeTarget::default();
     }
     crate::ffmpeg::decoder::HwDecodeTarget {
-        #[cfg(all(feature = "gpu", target_os = "windows"))]
-        d3d11_adapter_index: resolve_d3d11_adapter_index(gpu),
-        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
+        #[cfg(feature = "gpu")]
+        d3d11_adapter_index: gpu.and_then(reco_core::gpu::GpuContext::dxgi_adapter_index),
+        #[cfg(not(feature = "gpu"))]
         d3d11_adapter_index: None,
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         skip_cuda: gpu
             .is_some_and(|g| !g.supports_cuda_zero_copy() && g.supports_dmabuf_zero_copy()),
         #[cfg(all(not(feature = "gpu"), target_os = "linux"))]
         skip_cuda: false,
-    }
-}
-
-#[cfg(all(feature = "gpu", target_os = "windows"))]
-fn resolve_d3d11_adapter_index(gpu: Option<&reco_core::gpu::GpuContext>) -> Option<u32> {
-    let gpu = gpu?;
-    let luid = gpu.dx12_adapter_luid()?;
-    match reco_interop::d3d11::dxgi_adapter_index_for_luid(luid) {
-        Ok(Some(idx)) => Some(idx),
-        Ok(None) => {
-            log::warn!(
-                "No hardware DXGI adapter matches DX12 LUID {luid}; \
-                 using default FFmpeg D3D11VA adapter for host decode"
-            );
-            None
-        }
-        Err(err) => {
-            log::warn!("DXGI adapter enumeration failed for DX12 LUID {luid}: {err}");
-            None
-        }
     }
 }
 
