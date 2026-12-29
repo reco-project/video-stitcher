@@ -117,6 +117,24 @@
       "summary": "Standalone native Apple CoreML execution for `.mlmodelc` and cached-compiled `.mlpackage` models with Metal preprocessing."
     },
     {
+      "id": "coreai-native",
+      "name": "Core AI (native)",
+      "runtime": "Core AI (native)",
+      "priority": 1,
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "cargo_feature": "coreai",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [],
+      "model_formats": [
+        ".aimodel",
+        ".aimodelc"
+      ],
+      "summary": "Opt-in native Apple Core AI execution (macOS 27+ / iOS 27+) for `.aimodel` and `.aimodelc` bundles via weak-linked Swift bridge, with CoreML fallback on macOS 15-26."
+    },
+    {
       "id": "ncnn",
       "name": "NCNN",
       "runtime": "NCNN",

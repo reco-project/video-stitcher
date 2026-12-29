@@ -35,8 +35,18 @@ fn emit_windows_gpu_preference_exports(bin_name: &str) {
     }
 }
 
+fn emit_macos_coreai_swift_rpath() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" && std::env::var_os("CARGO_FEATURE_COREAI").is_some() {
+        // Resolve `@rpath/libswift_Concurrency.dylib` when rustc links with its default
+        // macOS 11.0 deployment target (< 12.0).
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
+}
+
 fn main() {
     // Export Windows hybrid-GPU preference symbols in the PE export table of `reco.exe`.
     emit_windows_gpu_preference_exports("reco");
+    emit_macos_coreai_swift_rpath();
     println!("cargo:rerun-if-changed=build.rs");
 }

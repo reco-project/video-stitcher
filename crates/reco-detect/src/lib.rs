@@ -67,6 +67,9 @@ mod cuda_kernels;
 // Standalone native CoreML inference (Apple Neural Engine / GPU / CPU).
 #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
 mod coreml_inference;
+// Standalone native Apple Core AI inference (macOS 27+ / iOS 27+ via Swift bridge).
+#[cfg(feature = "coreai")]
+mod coreai_inference;
 // Metal compute pipeline (NV12 → CHW f32 preprocess).
 #[cfg(all(
     feature = "gpu",
@@ -80,6 +83,11 @@ mod metal_compute;
 pub mod wgpu_preprocess;
 
 // Re-export portable sessions and composable detectors at crate root.
+#[cfg(feature = "coreai")]
+pub use coreai_inference::{
+    CoreAiComputeUnits, CoreAiSession, CoreAiSessionOptions, find_coreml_fallback_sibling,
+    is_coreai_available,
+};
 #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
 pub use coreml_inference::{CoreMlComputeUnits, CoreMlSession, CoreMlSessionOptions};
 #[cfg(feature = "ort")]
