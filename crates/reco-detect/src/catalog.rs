@@ -18,6 +18,8 @@ pub(crate) enum DetectorRuntime {
     TensorRtNative,
     /// Native Apple CoreML framework with Metal compute preprocessing.
     CoreMlNative,
+    /// Native Apple Core AI framework (macOS 27+ / iOS 27+) via Swift bridge.
+    CoreAiNative,
     /// Lightweight NCNN CPU runtime (ARM / Raspberry Pi / cross-platform).
     Ncnn,
 }
@@ -29,6 +31,7 @@ impl DetectorRuntime {
             Self::OnnxRuntime => "ONNX Runtime",
             Self::TensorRtNative => "TensorRT (native)",
             Self::CoreMlNative => "CoreML (native)",
+            Self::CoreAiNative => "Core AI (native)",
             Self::Ncnn => "NCNN",
         }
     }
@@ -97,6 +100,12 @@ impl DetectorBackendSpec {
                 DetectorRuntime::CoreMlNative => {
                     cfg!(all(
                         feature = "coreml",
+                        any(target_os = "macos", target_os = "ios")
+                    ))
+                }
+                DetectorRuntime::CoreAiNative => {
+                    cfg!(all(
+                        feature = "coreai",
                         any(target_os = "macos", target_os = "ios")
                     ))
                 }
@@ -193,6 +202,19 @@ pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
         zero_copy_inputs: &["metal"],
         model_formats: &[".mlmodelc", ".mlpackage"],
         summary: "Standalone native Apple CoreML execution for `.mlmodelc` and cached-compiled `.mlpackage` models with Metal preprocessing.",
+    },
+    DetectorBackendSpec {
+        id: "coreai-native",
+        name: "Core AI (native)",
+        runtime: DetectorRuntime::CoreAiNative,
+        ort_ep: None,
+        priority: 1,
+        platforms: &["macos", "ios"],
+        cargo_feature: "coreai",
+        gpu_accelerated: true,
+        zero_copy_inputs: &[],
+        model_formats: &[".aimodel", ".aimodelc"],
+        summary: "Opt-in native Apple Core AI execution (macOS 27+ / iOS 27+) for `.aimodel` and `.aimodelc` bundles via weak-linked Swift bridge, with CoreML fallback on macOS 15-26.",
     },
     DetectorBackendSpec {
         id: "ncnn",

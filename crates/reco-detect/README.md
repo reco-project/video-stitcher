@@ -7,6 +7,7 @@ Portable inference sessions (`InferenceSession`) and object-detection / framing 
 - **Portable `InferenceSession` runtimes:**
   - `OrtSession` (`ort` feature): multi-tensor ONNX Runtime (`F32`, `F16`, `U8`, `I32`, `I64`), Windows DXGI adapter-matched DirectML, CUDA/TensorRT EPs, and dynamic ORT plugin EPs.
   - `CoreMlSession` (`coreml` feature, macOS/iOS): standalone native Apple CoreML with dynamic `MLModelDescription` inspection, cached `.mlpackage` compilation, and selectable `MLComputeUnits`.
+  - `CoreAiSession` (`coreai` opt-in feature, macOS 27+ / iOS 27+): standalone native Apple Core AI via weak-linked Swift bridge for `.aimodel`/`.aimodelc` bundles, with sibling CoreML fallback on macOS 15-26.
   - `TrtSession` (`tensorrt-native` feature): direct multi-tensor TensorRT `.engine` execution on nonblocking CUDA streams without ORT.
   - `NcnnSession` (`ncnn` feature): lightweight NCNN CPU runtime without ORT or `wgpu`.
 - **Composable detection & preprocessing:**
@@ -20,6 +21,7 @@ Portable inference sessions (`InferenceSession`) and object-detection / framing 
 | `gpu` (default) | `wgpu` compute preprocessing + GPU interop | omit via `--no-default-features` for pure CPU / wgpu-free builds |
 | `ort` (default) | ONNX Runtime CPU + DirectML on Windows (when `cuda`/`tensorrt` off) + plugin EPs | works without `gpu` (`--no-default-features --features ort`) |
 | `coreml` (default) | Standalone native Apple CoreML (`.mlmodelc`, `.mlpackage`) | macOS/iOS only; decoupled from `ort` |
+| `coreai` | Native Apple Core AI (`.aimodel`, `.aimodelc`) | opt-in; macOS 27+ / iOS 27+ via weak-linked Swift bridge, falls back to CoreML on macOS 15-26 |
 | `cuda` | CUDA EP via ORT | requires CUDA 12 + ORT; excludes DirectML EP |
 | `tensorrt` | TensorRT EP via ORT | requires TensorRT 10; excludes DirectML EP |
 | `tensorrt-native` | Native TensorRT (no ORT) | Jetson / desktop NVIDIA, avoids ORT glibc pin |

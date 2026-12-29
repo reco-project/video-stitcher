@@ -173,7 +173,7 @@ pub fn setup_autocam(
     {
         let _ = (target, config, fps, source_is_gpu_resident);
         log::warn!(
-            "Autocam: no detector backend compiled in (enable ort, coreml, tensorrt-native, or ncnn). \
+            "Autocam: no detector backend compiled in (enable ort, coreml, coreai, tensorrt-native, or ncnn). \
              Session will run without AI camera control."
         );
         Ok(false)
@@ -265,6 +265,62 @@ fn select_detector(
         }
     }
 
+    #[cfg(feature = "coreai")]
+    if config.model_path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("aimodel") || ext.eq_ignore_ascii_case("aimodelc")
+    }) {
+        if reco_detect::is_coreai_available() {
+            let session = reco_detect::CoreAiSession::load(
+                &config.model_path,
+                &reco_detect::CoreAiSessionOptions::default(),
+            )?;
+            let labels = reco_detect::read_labels_file(config.model_path.with_extension("labels"));
+            return build_session_detector(
+                Box::new(session),
+                SessionHints {
+                    labels,
+                    preferred_input_size: None,
+                    end2end: None,
+                },
+                config,
+                sizes,
+                source_is_gpu_resident,
+                target,
+            );
+        }
+        #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
+        if let Some(fallback_path) = reco_detect::find_coreml_fallback_sibling(&config.model_path) {
+            log::warn!(
+                "Autocam: Core AI unavailable on this host; falling back to CoreML sibling {}",
+                fallback_path.display()
+            );
+            let session = reco_detect::CoreMlSession::load(
+                &fallback_path,
+                &reco_detect::CoreMlSessionOptions::default(),
+            )?;
+            let mut labels = session.class_names().to_vec();
+            if labels.is_empty() {
+                labels = reco_detect::read_labels_file(fallback_path.with_extension("labels"));
+            }
+            return build_session_detector(
+                Box::new(session),
+                SessionHints {
+                    labels,
+                    preferred_input_size: None,
+                    end2end: None,
+                },
+                config,
+                sizes,
+                source_is_gpu_resident,
+                target,
+            );
+        }
+        return Err(
+            "Core AI model requires macOS 27+ / iOS 27+ (or a sibling .mlmodelc/.mlpackage bundle for CoreML fallback)"
+                .into(),
+        );
+    }
+
     #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
     if config.model_path.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("mlmodelc") || ext.eq_ignore_ascii_case("mlpackage")
@@ -340,6 +396,7 @@ fn select_detector(
 
 #[cfg(any(
     feature = "ort",
+    feature = "coreai",
     all(feature = "coreml", any(target_os = "macos", target_os = "ios"))
 ))]
 struct SessionHints {
@@ -350,6 +407,7 @@ struct SessionHints {
 
 #[cfg(any(
     feature = "ort",
+    feature = "coreai",
     all(feature = "coreml", any(target_os = "macos", target_os = "ios"))
 ))]
 fn build_session_detector(
