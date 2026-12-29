@@ -66,6 +66,8 @@ pub struct CudaNv12Frame {
     /// `u16` sample. Detectors that expect 8-bit NV12 must convert P010 to
     /// 8-bit first by right-shifting each sample by 8 bits.
     pub is_10bit: bool,
+    /// Color matrix coefficients for YUV-to-RGB conversion (BT.601, BT.709, or BT.2020).
+    pub matrix: crate::format::YuvMatrix,
     /// Whether YUV uses full-range quantization; false means video range.
     pub is_full_range: bool,
 }

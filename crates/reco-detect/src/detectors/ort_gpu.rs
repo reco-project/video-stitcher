@@ -245,6 +245,7 @@ impl OrtGpuDetector {
             height,
             rotation,
             is_10bit,
+            matrix,
             is_full_range,
         } = *frame;
         reco_core::profile_scope!("gpu_yolo_detect");
@@ -329,8 +330,7 @@ impl OrtGpuDetector {
                 (y_ptr, y_pitch, uv_ptr, uv_pitch)
             };
 
-            // Combined NV12 -> float32 RGB CHW in one kernel pass.
-            // Expand limited-range input before the BT.709 conversion.
+            // Combined NV12 -> float32 RGB CHW in one kernel pass using the frame's YUV matrix/range.
             reco_core::profile_scope!("nv12_to_rgb_chw");
             crate::cuda_kernels::nv12_to_rgb_chw(
                 nv12_y,
@@ -346,6 +346,7 @@ impl OrtGpuDetector {
                 input.letterbox.pad_y,
                 input.letterbox.scale,
                 rotation,
+                matrix,
                 is_full_range,
                 &self.stream,
             )

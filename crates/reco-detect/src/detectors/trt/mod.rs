@@ -15,7 +15,7 @@ mod tests;
 use std::{ffi::c_void, path::Path};
 
 use reco_core::detect::detector::{
-    ChromaPlanes, CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame,
+    CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame, YuvPlanes,
 };
 use reco_core::geometry::CameraIndex;
 use reco_interop::cuda::{
@@ -256,6 +256,7 @@ impl TrtGpuDetector {
             layout.letterbox.pad_y,
             layout.letterbox.scale,
             frame.rotation,
+            frame.matrix,
             frame.is_full_range,
             &self.stream,
         )?;
@@ -306,27 +307,25 @@ impl TrtGpuDetector {
         match frame {
             DetectorFrame::CudaNv12(frame) => self.preprocess_nv12(layout, frame),
             DetectorFrame::Yuv(raw) => {
-                let ChromaPlanes::Nv12 { uv } = raw.chroma else {
+                let YuvPlanes::Nv12(nv12) = raw.planes else {
                     unreachable!("checked by detect")
                 };
+                raw.validate()?;
                 validate_nv12(layout.size)?;
-                let pixels = width as usize * height as usize;
-                if raw.y.len() < pixels || uv.len() < pixels / 2 {
-                    return Err("TensorRT NV12 input planes are too small".into());
-                }
                 if self.upload_nv12.is_none() {
                     self.upload_nv12 = Some(CudaBuffer::new(self.max_pixels * 3 / 2)?);
                 }
                 let y_ptr = self.upload_nv12.as_ref().unwrap().ptr();
                 let uv_ptr = y_ptr + self.max_pixels as u64;
-                // SAFETY: `upload_nv12` holds `self.max_pixels * 3 / 2` bytes (`>= pixels * 3 / 2`),
+                // SAFETY: `upload_nv12` holds `self.max_pixels * 3 / 2` bytes (`>= width * height * 3 / 2`),
+                // `raw.validate()` checked `nv12.y`/`nv12.uv` lengths against `y_stride`/`uv_stride`,
                 // and `self.stream.synchronize()` below drains both copies before returning.
                 let copy_result = unsafe {
                     cuda_memcpy_htod_2d_async(
                         y_ptr,
                         width as usize,
-                        raw.y,
-                        width as usize,
+                        nv12.y,
+                        nv12.y_stride,
                         width as usize,
                         height as usize,
                         &self.stream,
@@ -335,8 +334,8 @@ impl TrtGpuDetector {
                         cuda_memcpy_htod_2d_async(
                             uv_ptr,
                             width as usize,
-                            uv,
-                            width as usize,
+                            nv12.uv,
+                            nv12.uv_stride,
                             width as usize,
                             height as usize / 2,
                             &self.stream,
@@ -358,7 +357,8 @@ impl TrtGpuDetector {
                         height,
                         rotation: 0,
                         is_10bit: false,
-                        is_full_range: true,
+                        matrix: raw.color.matrix,
+                        is_full_range: raw.color.full_range,
                     },
                 )
             }
@@ -438,7 +438,7 @@ impl Detector for TrtGpuDetector {
     ) -> std::result::Result<Vec<Detection>, DetectorError> {
         reco_core::profile_scope!("trt_yolo_detect");
         let size = match frame {
-            DetectorFrame::Yuv(raw) if matches!(raw.chroma, ChromaPlanes::Nv12 { .. }) => {
+            DetectorFrame::Yuv(raw) if matches!(raw.planes, YuvPlanes::Nv12(_)) => {
                 (raw.width, raw.height)
             }
             DetectorFrame::CudaNv12(raw) => (raw.width, raw.height),

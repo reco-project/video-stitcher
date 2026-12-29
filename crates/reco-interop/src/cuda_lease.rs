@@ -172,6 +172,7 @@ impl CudaLease {
             height: image.y.texture.height(),
             rotation: image.rotation,
             is_10bit: image.format == GpuPixelFormat::P010,
+            matrix: image.color.matrix,
             is_full_range: image.color.full_range,
         }
     }
@@ -444,6 +445,7 @@ mod tests {
                 (frame.width, frame.height, frame.rotation),
                 (128, 96, rotation)
             );
+            assert_eq!(frame.matrix, color.matrix);
             assert_eq!(frame.is_full_range, full_range);
             assert_eq!(frame.is_10bit, format == GpuPixelFormat::P010);
             assert_eq!(lease.pixel_format(), format);

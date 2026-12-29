@@ -6,9 +6,10 @@ use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 
 use reco_core::detect::detector::{
-    ChromaPlanes, Detection, Detector, DetectorError, DetectorFrame, YuvView,
+    Detection, Detector, DetectorError, DetectorFrame, YuvPlanes, YuvView,
 };
 use reco_core::geometry::CameraIndex;
+use reco_core::render::color::YuvToRgb;
 
 use crate::letterbox::Letterbox;
 
@@ -162,11 +163,8 @@ impl NcnnYoloDetector {
 
     fn preprocess(&mut self, frame: &YuvView<'_>) -> Result<(Mat, Letterbox), DetectorError> {
         let layout = Letterbox::new((frame.width, frame.height), self.input_size)?;
-        if !frame.width.is_multiple_of(2)
-            || !frame.height.is_multiple_of(2)
-            || frame.width > i32::MAX as u32 / 3
-            || frame.height > i32::MAX as u32
-        {
+        frame.validate()?;
+        if frame.width > i32::MAX as u32 / 3 || frame.height > i32::MAX as u32 {
             return Err(failed(
                 "NCNN requires even YUV420 dimensions with a representable RGB stride",
             ));
@@ -181,37 +179,28 @@ impl NcnnYoloDetector {
         if rgb_len > i32::MAX as usize {
             return Err(failed("NCNN RGB dimensions exceed C integer indexing"));
         }
-        let chroma_valid = match &frame.chroma {
-            ChromaPlanes::Yuv420p { u, v } => u.len() >= pixels / 4 && v.len() >= pixels / 4,
-            ChromaPlanes::Nv12 { uv } => uv.len() >= pixels / 2,
-        };
-        if frame.y.len() < pixels || !chroma_valid {
-            return Err(failed(
-                "NCNN frame planes are shorter than their dimensions",
-            ));
-        }
+        let converter = YuvToRgb::new(frame.color);
         self.rgb
             .try_reserve(rgb_len.saturating_sub(self.rgb.len()))
             .map_err(|e| failed(format!("NCNN RGB allocation: {e}")))?;
         self.rgb.resize(rgb_len, 0);
         for y in 0..height {
             for x in 0..width {
-                let luma = frame.y[y * width + x] as f32;
-                let (u, v) = match &frame.chroma {
-                    ChromaPlanes::Yuv420p { u, v } => {
-                        let index = (y / 2) * (width / 2) + x / 2;
-                        (u[index] as f32 - 128.0, v[index] as f32 - 128.0)
+                let (luma, u, v) = match frame.planes {
+                    YuvPlanes::Yuv420p(p) => {
+                        let ci = (y / 2) * (width / 2) + x / 2;
+                        (p.y[y * width + x], p.u[ci], p.v[ci])
                     }
-                    ChromaPlanes::Nv12 { uv } => {
-                        let index = (y / 2) * width + (x / 2) * 2;
-                        (uv[index] as f32 - 128.0, uv[index + 1] as f32 - 128.0)
+                    YuvPlanes::Nv12(p) => {
+                        let ci = (y / 2) * p.uv_stride + (x / 2) * 2;
+                        (p.y[y * p.y_stride + x], p.uv[ci], p.uv[ci + 1])
                     }
                 };
+                let [r, g, b] = converter.convert_u8(luma, u, v);
                 let rgb = &mut self.rgb[(y * width + x) * 3..][..3];
-                // Full-range BT.709 YUV -> RGB.
-                rgb[0] = (luma + 1.5748 * v).clamp(0.0, 255.0) as u8;
-                rgb[1] = (luma - 0.1873 * u - 0.4681 * v).clamp(0.0, 255.0) as u8;
-                rgb[2] = (luma + 1.8556 * u).clamp(0.0, 255.0) as u8;
+                rgb[0] = (r * 255.0).round() as u8;
+                rgb[1] = (g * 255.0).round() as u8;
+                rgb[2] = (b * 255.0).round() as u8;
             }
         }
         let resized = Mat(unsafe {

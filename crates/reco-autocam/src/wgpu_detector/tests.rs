@@ -112,6 +112,10 @@ fn declared_cameras_share_one_model_tensor_and_invalid_frames_do_not_reach_infer
         width,
         height,
         rotation: 0,
+        color: reco_core::detect::detector::YuvColor {
+            full_range: true,
+            ..Default::default()
+        },
     };
     assert!(detector.detect(2, &frame(0, sizes[0])).is_err());
     assert!(detector.detect(0, &frame(0, sizes[1])).is_err());

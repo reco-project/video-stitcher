@@ -1110,7 +1110,7 @@ mod tests {
     fn failed_camera_observations_stop_influencing_field_targets() {
         use reco_core::Session;
         use reco_core::detect::detector::{
-            ChromaPlanes, Detection, Detector, DetectorError, DetectorFrame, YuvView,
+            Detection, Detector, DetectorError, DetectorFrame, YuvColor, YuvView,
         };
         use reco_core::render::viewport::ViewportSize;
         use reco_core::stitch::{CpuExecutor, Executor};
@@ -1128,7 +1128,7 @@ mod tests {
                 let DetectorFrame::Yuv(frame) = frame else {
                     unreachable!()
                 };
-                match frame.y[0] {
+                match frame.y_plane()[0] {
                     0 => Ok(vec![]),
                     1 => Ok(vec![Detection {
                         camera,
@@ -1151,15 +1151,14 @@ mod tests {
                 .map(|(camera, value)| {
                     (
                         camera,
-                        DetectorFrame::Yuv(YuvView {
-                            y: std::slice::from_ref(value),
-                            chroma: ChromaPlanes::Yuv420p {
-                                u: &[128],
-                                v: &[128],
-                            },
-                            width: 1,
-                            height: 1,
-                        }),
+                        DetectorFrame::Yuv(YuvView::packed_yuv420p(
+                            1,
+                            1,
+                            std::slice::from_ref(value),
+                            &[128],
+                            &[128],
+                            YuvColor::default(),
+                        )),
                     )
                 })
                 .collect();

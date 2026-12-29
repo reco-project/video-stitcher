@@ -445,7 +445,7 @@ pub(crate) fn create_ort_session(
     create_session(model_path, fallback_labels, false)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
 pub(crate) fn create_cuda_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,

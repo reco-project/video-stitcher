@@ -5,13 +5,17 @@
 
 #[cfg(feature = "ort")]
 pub(crate) mod cpu;
-#[cfg(all(feature = "ort", target_os = "macos"))]
+#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(feature = "ort", test))]
 pub(crate) mod names;
 #[cfg(feature = "ncnn")]
 pub(crate) mod ncnn;
-#[cfg(all(feature = "ort", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "gpu",
+    feature = "ort",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub(crate) mod ort_gpu;
 #[cfg(feature = "tensorrt-native")]
 pub(crate) mod trt;

@@ -269,6 +269,7 @@ fn missing_providers_reject_cuda_but_allow_host_inference() {
         height: 2,
         rotation: 0,
         is_10bit: false,
+        matrix: reco_core::render::color::YuvMatrix::Bt709,
         is_full_range: true,
     });
     assert!(matches!(
@@ -300,7 +301,7 @@ fn missing_runtime_returns_errors() {
         run_child(CASE, false);
         return;
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
     for sizes in [vec![], vec![(0, 2)], vec![(3, 2)]] {
         let error = crate::OrtGpuDetector::try_new("unused.onnx", &sizes, 0.1, vec![], false)
             .err()

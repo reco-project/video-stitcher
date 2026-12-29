@@ -13,13 +13,16 @@
 //! The NCNN backend is gated behind `ncnn`.
 
 mod catalog;
+pub mod decode;
 mod detectors;
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 mod letterbox;
-#[cfg(all(test, not(all(feature = "ort", target_os = "macos"))))]
+#[cfg(all(test, not(all(feature = "gpu", feature = "ort", target_os = "macos"))))]
 #[path = "metal_compute/params.rs"]
 mod metal_params;
 #[cfg(feature = "ort")]
 mod ort_session;
+pub mod preprocess;
 mod probe;
 
 // GPU preprocessing primitives consumed by the backends above. These
@@ -36,28 +39,34 @@ mod probe;
 //
 // CUDA kernels (P010→NV12, NV12→RGB CHW, RGBA→RGB CHW) for GPU YOLO preprocess.
 #[cfg(all(
+    feature = "gpu",
     any(target_os = "linux", target_os = "windows"),
     any(feature = "ort", feature = "tensorrt-native", test)
 ))]
 mod cuda_kernels;
 // CoreML inference wrap (Apple Neural Engine / GPU / CPU).
-#[cfg(all(feature = "ort", target_os = "macos"))]
+#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
 mod coreml_inference;
 // Metal compute pipeline (NV12 → CHW f32 preprocess).
-#[cfg(all(feature = "ort", target_os = "macos"))]
+#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
 mod metal_compute;
 // wgpu compute preprocessing (NV12 → CHW f32). Universal path for
 // DirectML / non-CUDA detection on any GPU with wgpu support.
+#[cfg(feature = "gpu")]
 pub mod wgpu_preprocess;
 
 // Re-export detector types at crate root for convenience.
 #[cfg(feature = "ort")]
 pub use detectors::cpu::CpuYoloDetector;
-#[cfg(all(feature = "ort", target_os = "macos"))]
+#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
 pub use detectors::metal::MetalYoloDetector;
 #[cfg(feature = "ncnn")]
 pub use detectors::ncnn::NcnnYoloDetector;
-#[cfg(all(feature = "ort", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "gpu",
+    feature = "ort",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub use detectors::ort_gpu::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
 pub use detectors::trt::TrtGpuDetector;

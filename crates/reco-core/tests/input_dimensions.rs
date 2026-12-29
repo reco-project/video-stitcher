@@ -92,7 +92,7 @@ impl Detector for ShapeDetector {
         let DetectorFrame::Yuv(v) = f else {
             panic!("expected host image")
         };
-        assert_eq!(v.y.len(), (v.width * v.height) as usize);
+        assert_eq!(v.y_plane().len(), (v.width * v.height) as usize);
         self.0.lock().unwrap().push((cam, (v.width, v.height)));
         Ok(vec![])
     }

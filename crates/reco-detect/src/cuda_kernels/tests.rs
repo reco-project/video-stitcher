@@ -235,8 +235,10 @@ fn rgba_letterbox_preserves_nearest_sampling_stride_and_overwrites_padding() {
                     {
                         114.0 / 255.0
                     } else {
-                        let sx = (((ox - pad_x) as f32 / scale) as u32).min(src_w - 1) as usize;
-                        let sy = (((oy - pad_y) as f32 / scale) as u32).min(src_h - 1) as usize;
+                        let sx =
+                            ((((ox - pad_x) as f32 + 0.5) / scale) as u32).min(src_w - 1) as usize;
+                        let sy =
+                            ((((oy - pad_y) as f32 + 0.5) / scale) as u32).min(src_h - 1) as usize;
                         rgba[1 + sy * pitch + sx * 4 + channel] as f32 / 255.0
                     };
                     let actual =
@@ -435,8 +437,22 @@ fn check_tensor(sizes: &[(u32, u32)], y_pitch: u32, uv_pitch: u32, p010: bool) {
         let pad_y = (DST - content_h) / 2;
         for rotation in [0, 180] {
             nv12_to_rgb_chw(
-                y.0, uv.0, tensor.0, y_stride, uv_stride, width, height, DST, DST, pad_x, pad_y,
-                scale, rotation, true, &stream,
+                y.0,
+                uv.0,
+                tensor.0,
+                y_stride,
+                uv_stride,
+                width,
+                height,
+                DST,
+                DST,
+                pad_x,
+                pad_y,
+                scale,
+                rotation,
+                reco_core::render::color::YuvMatrix::Bt709,
+                true,
+                &stream,
             )
             .unwrap();
             stream.synchronize().unwrap();
@@ -451,8 +467,10 @@ fn check_tensor(sizes: &[(u32, u32)], y_pitch: u32, uv_pitch: u32, p010: bool) {
                         {
                             114.0 / 255.0
                         } else {
-                            let mut x = (((ox - pad_x) as f32 / scale) as u32).min(width - 1);
-                            let mut y = (((oy - pad_y) as f32 / scale) as u32).min(height - 1);
+                            let mut x =
+                                ((((ox - pad_x) as f32 + 0.5) / scale) as u32).min(width - 1);
+                            let mut y =
+                                ((((oy - pad_y) as f32 + 0.5) / scale) as u32).min(height - 1);
                             if rotation == 180 {
                                 x = width - 1 - x;
                                 y = height - 1 - y;
@@ -513,7 +531,22 @@ fn nv12_range_expansion_matches_neutral_and_chromatic_samples() {
         let output = Buffer::bytes(&vec![0; 3 * 8 * 8 * 4], &stream);
         for full_range in [false, true] {
             nv12_to_rgb_chw(
-                y.0, uv.0, output.0, 4, 4, 4, 2, 8, 8, 0, 2, 2., 0, full_range, &stream,
+                y.0,
+                uv.0,
+                output.0,
+                4,
+                4,
+                4,
+                2,
+                8,
+                8,
+                0,
+                2,
+                2.,
+                0,
+                reco_core::render::color::YuvMatrix::Bt709,
+                full_range,
+                &stream,
             )
             .unwrap();
             stream.synchronize().unwrap();
