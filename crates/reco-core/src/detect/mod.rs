@@ -4,6 +4,7 @@
 //! Implementations live in `reco-detect` and `reco-autocam`.
 
 pub mod detector;
+pub mod inference;
 pub mod mapped_detection;
 pub mod panner;
 pub mod pipeline_event;

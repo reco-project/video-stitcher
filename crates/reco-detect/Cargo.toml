@@ -10,20 +10,21 @@ description = "Detection backends for reco: YOLO (CPU/GPU/TensorRT/Metal), futur
 links = "tensorrt_wrapper"
 
 [features]
-default = ["ort"]
+default = ["gpu", "ort"]
+gpu = ["dep:wgpu", "reco-core/gpu", "reco-interop/gpu"]
 ort = ["dep:ort", "dep:dirs"]
-cuda = ["ort", "ort/cuda"]
-tensorrt = ["ort", "ort/tensorrt", "dep:hmac-sha256"]
+cuda = ["gpu", "ort", "ort/cuda"]
+tensorrt = ["gpu", "ort", "ort/tensorrt", "dep:hmac-sha256"]
 coreml = ["ort", "ort/coreml"]
 directml = ["ort", "ort/directml"]
 load-dynamic = ["ort", "ort/load-dynamic", "dep:libloading"]
-tensorrt-native = ["dep:libloading"]
+tensorrt-native = ["gpu", "dep:libloading"]
 ncnn = []
 profiling = ["reco-core/profiling", "reco-interop/profiling"]
 
 [dependencies]
-reco-core = { path = "../reco-core" }
-reco-interop = { path = "../reco-interop" }
+reco-core = { path = "../reco-core", default-features = false }
+reco-interop = { path = "../reco-interop", default-features = false }
 # Pin `api-24` explicitly because ort 2.0.0-rc.15 defaults to `api-31`,
 # while desktop packaging and CI (`scripts/*-desktop.json`, `release.yml`)
 # ship ONNX Runtime 1.24.4. Targeting C API 24 keeps `load-dynamic`
@@ -40,7 +41,7 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
 dirs = { version = "6", optional = true }
 hmac-sha256 = { version = "1.1.14", optional = true }
 libloading = { version = "0.9", optional = true }
-wgpu = "28"
+wgpu = { version = "28", optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

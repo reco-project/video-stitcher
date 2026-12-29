@@ -329,12 +329,16 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
 
         let y = vec![value; pixels];
         let uv = vec![128; pixels / 2];
-        let nv12 = DetectorFrame::Yuv(YuvView {
-            y: &y,
-            chroma: ChromaPlanes::Nv12 { uv: &uv },
+        let nv12 = DetectorFrame::Yuv(YuvView::packed_nv12(
             width,
             height,
-        });
+            &y,
+            &uv,
+            reco_core::detect::detector::YuvColor {
+                full_range: true,
+                ..Default::default()
+            },
+        ));
         let expected_nv12 = check_output(&mut detector, camera, &nv12);
         let y_pitch = width as usize + 8;
         let uv_pitch = width as usize + 16;
@@ -349,6 +353,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height,
             rotation: 0,
             is_10bit: false,
+            matrix: reco_core::render::color::YuvMatrix::Bt709,
             is_full_range: true,
         };
         close(
@@ -424,22 +429,25 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
                 height: 4,
                 rotation: 0,
                 is_10bit: false,
+                matrix: reco_core::render::color::YuvMatrix::Bt709,
                 is_full_range,
             }),
         );
-        if is_full_range {
-            let host = check_output(
-                &mut detector,
-                0,
-                &DetectorFrame::Yuv(YuvView {
-                    y: &y,
-                    chroma: ChromaPlanes::Nv12 { uv: &uv },
-                    width: 8,
-                    height: 4,
-                }),
-            );
-            close(&actual, &host);
-        }
+        let host = check_output(
+            &mut detector,
+            0,
+            &DetectorFrame::Yuv(YuvView::packed_nv12(
+                8,
+                4,
+                &y,
+                &uv,
+                reco_core::detect::detector::YuvColor {
+                    full_range: is_full_range,
+                    ..Default::default()
+                },
+            )),
+        );
+        close(&actual, &host);
         let y_f = if is_full_range {
             f32::from(luma)
         } else {
@@ -480,6 +488,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height: 4,
             rotation: 180,
             is_10bit: false,
+            matrix: reco_core::render::color::YuvMatrix::Bt709,
             is_full_range: true,
         }),
     );
@@ -487,12 +496,16 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
     let expected = check_output(
         &mut detector,
         0,
-        &DetectorFrame::Yuv(YuvView {
-            y: &reversed,
-            chroma: ChromaPlanes::Nv12 { uv: &uv },
-            width: 8,
-            height: 4,
-        }),
+        &DetectorFrame::Yuv(YuvView::packed_nv12(
+            8,
+            4,
+            &reversed,
+            &uv,
+            reco_core::detect::detector::YuvColor {
+                full_range: true,
+                ..Default::default()
+            },
+        )),
     );
     close(&actual, &expected);
 
@@ -526,6 +539,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height: 4,
             rotation: 0,
             is_10bit: true,
+            matrix: reco_core::render::color::YuvMatrix::Bt709,
             is_full_range: true,
         }),
         DetectorFrame::CudaRgba {
@@ -551,12 +565,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             width: 8,
             height: 4,
         },
-        DetectorFrame::Yuv(YuvView {
-            y: &[],
-            chroma: ChromaPlanes::Nv12 { uv: &[] },
-            width: 8,
-            height: 4,
-        }),
+        DetectorFrame::Yuv(YuvView::packed_nv12(8, 4, &[], &[], Default::default())),
         DetectorFrame::CudaNv12(CudaNv12Frame {
             y_ptr: 1,
             uv_ptr: 1,
@@ -566,6 +575,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height: 4,
             rotation: 0,
             is_10bit: false,
+            matrix: reco_core::render::color::YuvMatrix::Bt709,
             is_full_range: true,
         }),
         DetectorFrame::CudaNv12(CudaNv12Frame {
@@ -577,6 +587,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height: 4,
             rotation: 90,
             is_10bit: false,
+            matrix: reco_core::render::color::YuvMatrix::Bt709,
             is_full_range: true,
         }),
     ] {
@@ -601,12 +612,14 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
     assert!(matches!(
         letterboxed.detect(
             0,
-            &DetectorFrame::Yuv(YuvView {
-                y: &[],
-                chroma: ChromaPlanes::Yuv420p { u: &[], v: &[] },
-                width: 8,
-                height: 4
-            })
+            &DetectorFrame::Yuv(YuvView::packed_yuv420p(
+                8,
+                4,
+                &[],
+                &[],
+                &[],
+                Default::default(),
+            ))
         ),
         Err(DetectorError::UnsupportedFrameKind)
     ));

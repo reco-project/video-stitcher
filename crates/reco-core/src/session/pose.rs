@@ -3,13 +3,15 @@
 use std::time::{Duration, Instant};
 
 use super::{Session, SessionError};
-use crate::detect::detector::{ChromaPlanes, Detection, DetectorError, DetectorFrame, YuvView};
+use crate::detect::detector::{Detection, DetectorError, DetectorFrame, YuvView};
 use crate::detect::mapped_detection::MappedDetection;
 use crate::detect::panner::PanContext;
 use crate::detect::pipeline_event::PipelineEvent;
 use crate::detect::tracker::WorldState;
 use crate::geometry::{CameraIndex, WorldPose};
 use crate::log_throttle::LogThrottle;
+use crate::render::color::{YuvColor, YuvSampleFormat};
+use crate::render::planes::Nv12Planes;
 use crate::source::{CaptureTiming, FrameSet};
 
 impl Session {
@@ -302,7 +304,12 @@ impl Session {
         frame
             .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
-        let full_range = self.executor.source_color().full_range;
+        let source_color = self.executor.source_color();
+        let cpu_8bit_color = YuvColor {
+            samples: YuvSampleFormat::Unorm8,
+            ..source_color
+        };
+        let full_range = source_color.full_range;
         let has_detector = self.detector.is_some();
         let rotations = self.executor.camera_rotations();
         let camera_rot = |cam: usize| rotations.get(cam).copied().unwrap_or(0).rem_euclid(360);
@@ -326,7 +333,7 @@ impl Session {
                     .enumerate()
                     .map(|(c, d)| {
                         let rot = camera_rot(c);
-                        (rot != 0 || !d.is_packed()).then(|| rotate_nv12_data(d, rot))
+                        (rot != 0).then(|| rotate_nv12_data(d, rot))
                     })
                     .collect();
                 Vec::new()
@@ -365,12 +372,14 @@ impl Session {
                     let d = rotated_yuv420p.get(c).and_then(|r| r.as_ref()).unwrap_or(d);
                     (
                         c,
-                        DetectorFrame::Yuv(YuvView {
-                            y: &d.y,
-                            chroma: ChromaPlanes::Yuv420p { u: &d.u, v: &d.v },
-                            width: d.size.0,
-                            height: d.size.1,
-                        }),
+                        DetectorFrame::Yuv(YuvView::packed_yuv420p(
+                            d.size.0,
+                            d.size.1,
+                            &d.y,
+                            &d.u,
+                            &d.v,
+                            cpu_8bit_color,
+                        )),
                     )
                 })
                 .collect(),
@@ -380,17 +389,19 @@ impl Session {
                 .map(|(c, d)| {
                     let d = rotated_nv12.get(c).and_then(|r| r.as_ref()).unwrap_or(d);
                     let (w, h) = d.size();
-                    let px = w as usize * h as usize;
                     (
                         c,
-                        DetectorFrame::Yuv(YuvView {
-                            y: &d.y_plane()[..px],
-                            chroma: ChromaPlanes::Nv12 {
-                                uv: &d.uv_plane()[..px / 2],
+                        DetectorFrame::Yuv(YuvView::from_nv12(
+                            w,
+                            h,
+                            Nv12Planes {
+                                y: d.y_plane(),
+                                uv: d.uv_plane(),
+                                y_stride: d.y_stride(),
+                                uv_stride: d.uv_stride(),
                             },
-                            width: w,
-                            height: h,
-                        }),
+                            cpu_8bit_color,
+                        )),
                     )
                 })
                 .collect(),
@@ -401,12 +412,13 @@ impl Session {
                     let (w, h) = d.size();
                     (
                         c,
-                        DetectorFrame::Yuv(YuvView {
-                            y: d.y_plane(),
-                            chroma: ChromaPlanes::Nv12 { uv: d.uv_plane() },
-                            width: w,
-                            height: h,
-                        }),
+                        DetectorFrame::Yuv(YuvView::packed_nv12(
+                            w,
+                            h,
+                            d.y_plane(),
+                            d.uv_plane(),
+                            cpu_8bit_color,
+                        )),
                     )
                 })
                 .collect(),
@@ -469,6 +481,7 @@ impl Session {
                             .into(),
                     ));
                 }
+                let base_color = self.executor.source_color();
                 let frames: Vec<_> = cams
                     .iter()
                     .enumerate()
@@ -477,6 +490,15 @@ impl Session {
                             (cam, DetectorFrame::CudaNv12(lease.cuda_frame()))
                         } else {
                             let ((y_view, uv_view), f) = (lease.views(), lease.cuda_frame());
+                            let color = YuvColor {
+                                full_range: f.is_full_range,
+                                samples: if f.is_10bit {
+                                    YuvSampleFormat::P010
+                                } else {
+                                    YuvSampleFormat::Unorm8
+                                },
+                                ..base_color
+                            };
                             (
                                 cam,
                                 DetectorFrame::WgpuNv12 {
@@ -485,6 +507,7 @@ impl Session {
                                     width: f.width,
                                     height: f.height,
                                     rotation: f.rotation,
+                                    color,
                                 },
                             )
                         }
@@ -573,6 +596,7 @@ impl Session {
             )));
         }
         let sizes = self.source_sizes();
+        let color = self.executor.source_color();
         let frames: Vec<_> = views
             .iter()
             .enumerate()
@@ -586,6 +610,7 @@ impl Session {
                         width: sizes[cam].0,
                         height: sizes[cam].1,
                         rotation,
+                        color,
                     },
                 )
             })

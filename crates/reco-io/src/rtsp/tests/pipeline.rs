@@ -46,7 +46,7 @@ impl Detector for Counter {
         let DetectorFrame::Yuv(image) = frame else {
             panic!("host image expected")
         };
-        assert!(image.y.iter().any(|&v| v > 32));
+        assert!(image.y_plane().iter().any(|&v| v > 32));
         self.0.lock().unwrap()[camera] += 1;
         Ok(Vec::new())
     }

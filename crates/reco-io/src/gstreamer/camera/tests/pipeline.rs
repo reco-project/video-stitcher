@@ -145,7 +145,7 @@ impl Detector for RecordingDetector {
         let DetectorFrame::Yuv(image) = frame else {
             panic!("expected host detector input");
         };
-        self.0.lock().unwrap().push((camera, image.y[0]));
+        self.0.lock().unwrap().push((camera, image.y_plane()[0]));
         Ok(Vec::new())
     }
 }

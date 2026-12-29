@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 [features]
 default = ["ort"]
 # Detector adapters include GPU preprocessing; tracking, panning and ROI need neither GPU nor inference libraries.
-detectors = ["dep:reco-detect", "dep:wgpu", "reco-core/gpu"]
+detectors = ["dep:reco-detect", "reco-detect/gpu", "dep:wgpu", "reco-core/gpu"]
 ort = ["detectors", "reco-detect/ort"]
 cuda = ["ort", "reco-detect/cuda"]
 tensorrt = ["ort", "reco-detect/tensorrt"]

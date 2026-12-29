@@ -1119,8 +1119,9 @@ pub fn yuv_to_rgb(y: f64, cb: f64, cr: f64, color: YuvColor) -> [f64; 3] {
     YuvToRgb::new(color).convert(y, cb, cr)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct YuvToRgb {
+/// Precomputed YCbCr-to-RGB converter for a fixed [`YuvColor`] matrix and range.
+#[derive(Clone, Copy, Debug)]
+pub struct YuvToRgb {
     black: f64,
     neutral: f64,
     y_scale: f64,
@@ -1129,7 +1130,8 @@ pub(crate) struct YuvToRgb {
 }
 
 impl YuvToRgb {
-    pub(crate) fn new(color: YuvColor) -> Self {
+    /// Precompute range scaling and matrix coefficients for `color`.
+    pub fn new(color: YuvColor) -> Self {
         let (black, neutral, y_scale, c_scale) = match (color.samples, color.full_range) {
             (YuvSampleFormat::Unorm8, false) => {
                 (16.0 / 255.0, 128.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0)
@@ -1170,8 +1172,9 @@ impl YuvToRgb {
         }
     }
 
+    /// Convert normalized YCbCr samples in `[0, 1]` to clamped R'G'B' in `[0, 1]`.
     #[inline]
-    pub(crate) fn convert(self, y: f64, cb: f64, cr: f64) -> [f64; 3] {
+    pub fn convert(self, y: f64, cb: f64, cr: f64) -> [f64; 3] {
         let y = (y - self.black) * self.y_scale;
         let cb = (cb - self.neutral) * self.c_scale;
         let cr = (cr - self.neutral) * self.c_scale;
@@ -1181,6 +1184,17 @@ impl YuvToRgb {
             (y - g_cb * cb - g_cr * cr).clamp(0.0, 1.0),
             (y + b_cb * cb).clamp(0.0, 1.0),
         ]
+    }
+
+    /// Convert 8-bit YCbCr bytes to clamped float32 R'G'B' in `[0, 1]`.
+    #[inline]
+    pub fn convert_u8(self, y: u8, cb: u8, cr: u8) -> [f32; 3] {
+        let [r, g, b] = self.convert(
+            f64::from(y) / 255.0,
+            f64::from(cb) / 255.0,
+            f64::from(cr) / 255.0,
+        );
+        [r as f32, g as f32, b as f32]
     }
 }
 

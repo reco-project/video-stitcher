@@ -95,9 +95,9 @@ kernel void nv12_to_chw_tensor(
         return;
     }
 
-    // Map back to source coordinates for bilinear sampling.
-    float src_x = fx / params.scale;
-    float src_y = fy / params.scale;
+    // Map back to source coordinates using pixel-center bilinear sampling.
+    float src_x = (fx + 0.5) / params.scale - 0.5;
+    float src_y = (fy + 0.5) / params.scale - 0.5;
 
     // Normalized texture coordinates for Metal sampler.
     float2 tex_coord = float2(

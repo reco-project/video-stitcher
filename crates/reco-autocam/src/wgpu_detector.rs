@@ -74,6 +74,7 @@ impl Detector for WgpuPreprocessingDetector {
                 width,
                 height,
                 rotation,
+                color,
             } => {
                 if self.source_sizes.get(camera) != Some(&(*width, *height)) {
                     return Err(DetectorError::InferenceFailed(format!(
@@ -81,11 +82,12 @@ impl Detector for WgpuPreprocessingDetector {
                     )));
                 }
                 let input_size = self.preprocessor.input_size();
-                let tensor = self.preprocessor.preprocess(
+                let (tensor, _) = self.preprocessor.preprocess(
                     &self.gpu,
                     (y_view, uv_view),
                     (*width, *height),
                     *rotation,
+                    *color,
                 )?;
                 let inner_frame = DetectorFrame::PreprocessedChw {
                     data: tensor,

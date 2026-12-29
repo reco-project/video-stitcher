@@ -212,7 +212,11 @@ const NV12_TO_RGB_CHW_PTX: &[u8] = b"
     .param .u32 content_h,
     .param .f32 scale,
     .param .u32 flip180,
-    .param .u32 full_range
+    .param .u32 full_range,
+    .param .f32 m_r_cr,
+    .param .f32 m_g_cb,
+    .param .f32 m_g_cr,
+    .param .f32 m_b_cb
 )
 {
     .reg .u32 %ox, %oy, %dw, %dh, %px, %py, %sw, %sh, %ypitch, %uvpitch;
@@ -271,9 +275,10 @@ const NV12_TO_RGB_CHW_PTX: &[u8] = b"
     setp.ge.u32 %p, %oy, %tmp;
     @%p bra write_pixel;
 
-    // map to source coordinates using nearest sampling
+    // map to source coordinates using pixel-center nearest sampling: floor((d + 0.5) / scale)
     sub.u32 %tmp, %ox, %px;
     cvt.rn.f32.u32 %srcx, %tmp;
+    add.rn.f32 %srcx, %srcx, 0f3F000000;
     div.rn.f32 %srcx, %srcx, %inv_scale;
     cvt.rzi.u32.f32 %sx0, %srcx;
     sub.u32 %tmp2, %sw, 1;
@@ -281,6 +286,7 @@ const NV12_TO_RGB_CHW_PTX: &[u8] = b"
 
     sub.u32 %tmp, %oy, %py;
     cvt.rn.f32.u32 %srcy, %tmp;
+    add.rn.f32 %srcy, %srcy, 0f3F000000;
     div.rn.f32 %srcy, %srcy, %inv_scale;
     cvt.rzi.u32.f32 %sy0, %srcy;
     sub.u32 %tmp2, %sh, 1;
@@ -336,18 +342,20 @@ const NV12_TO_RGB_CHW_PTX: &[u8] = b"
     mul.f32 %u_val, %u_val, 0f3F91B6DB;
     mul.f32 %v_val, %v_val, 0f3F91B6DB;
 color_ready:
-    // R
-    mov.f32 %t1, 0f3FC9930C;  // 1.5748
+    // R = Y + m_r_cr * (V - 128)
+    ld.param.f32 %t1, [m_r_cr];
     fma.rn.f32 %r, %t1, %v_val, %y00;
 
-    // G
-    mov.f32 %t1, 0fBE3FCB92;  // -0.1873
+    // G = Y - m_g_cb * (U - 128) - m_g_cr * (V - 128)
+    ld.param.f32 %t1, [m_g_cb];
+    neg.f32 %t1, %t1;
     fma.rn.f32 %g, %t1, %u_val, %y00;
-    mov.f32 %t2, 0fBEEFAACE;  // -0.4681
+    ld.param.f32 %t2, [m_g_cr];
+    neg.f32 %t2, %t2;
     fma.rn.f32 %g, %t2, %v_val, %g;
 
-    // B
-    mov.f32 %t1, 0f3FED844D;  // 1.8556
+    // B = Y + m_b_cb * (U - 128)
+    ld.param.f32 %t1, [m_b_cb];
     fma.rn.f32 %b, %t1, %u_val, %y00;
 
     // clamp to [0, 255] and normalize to [0, 1]
@@ -497,6 +505,7 @@ pub(crate) fn nv12_to_rgb_chw(
     pad_y: u32,
     scale: f32,
     rotation: i32,
+    matrix: reco_core::render::color::YuvMatrix,
     full_range: bool,
     stream: &CudaStream,
 ) -> Result<(), CudaInteropError> {
@@ -523,8 +532,13 @@ pub(crate) fn nv12_to_rgb_chw(
     let mut sc_val = scale;
     let mut flip_val: u32 = if rotation == 180 { 1 } else { 0 };
     let mut full_range_val = u32::from(full_range);
+    let [mut m_r_cr, mut m_g_cb, mut m_g_cr, mut m_b_cb]: [f32; 4] = match matrix {
+        reco_core::render::color::YuvMatrix::Bt709 => [1.5748, 0.1873, 0.4681, 1.8556],
+        reco_core::render::color::YuvMatrix::Bt2020Ncl => [1.4746, 0.16455313, 0.57135314, 1.8814],
+        reco_core::render::color::YuvMatrix::Bt601 => [1.402, 0.3441363, 0.7141363, 1.772],
+    };
 
-    let mut args: [*mut c_void; 16] = [
+    let mut args: [*mut c_void; 20] = [
         (&mut y_val as *mut u64).cast(),
         (&mut uv_val as *mut u64).cast(),
         (&mut dst_val as *mut u64).cast(),
@@ -541,6 +555,10 @@ pub(crate) fn nv12_to_rgb_chw(
         (&mut sc_val as *mut f32).cast(),
         (&mut flip_val as *mut u32).cast(),
         (&mut full_range_val as *mut u32).cast(),
+        (&mut m_r_cr as *mut f32).cast(),
+        (&mut m_g_cb as *mut f32).cast(),
+        (&mut m_g_cr as *mut f32).cast(),
+        (&mut m_b_cb as *mut f32).cast(),
     ];
 
     // SAFETY: Argument types/order match the PTX entry point and validated extents bound all memory accesses.
@@ -637,9 +655,10 @@ const RGBA_TO_RGB_CHW_PTX: &[u8] = b"
     ld.param.u32 %sh, [src_h];
     ld.param.f32 %inv_scale, [scale];
 
-    // map to source coordinates using nearest sampling
+    // map to source coordinates using pixel-center nearest sampling: floor((d + 0.5) / scale)
     sub.u32 %tmp, %ox, %px;
     cvt.rn.f32.u32 %srcx, %tmp;
+    add.rn.f32 %srcx, %srcx, 0f3F000000;
     div.rn.f32 %srcx, %srcx, %inv_scale;
     cvt.rzi.u32.f32 %sx0, %srcx;
     sub.u32 %tmp2, %sw, 1;
@@ -647,6 +666,7 @@ const RGBA_TO_RGB_CHW_PTX: &[u8] = b"
 
     sub.u32 %tmp, %oy, %py;
     cvt.rn.f32.u32 %srcy, %tmp;
+    add.rn.f32 %srcy, %srcy, 0f3F000000;
     div.rn.f32 %srcy, %srcy, %inv_scale;
     cvt.rzi.u32.f32 %sy0, %srcy;
     sub.u32 %tmp2, %sh, 1;

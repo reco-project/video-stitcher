@@ -2,7 +2,7 @@
 
 use super::*;
 use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::detect::detector::{ChromaPlanes, DetectorFrame, YuvView};
+use reco_core::detect::detector::{DetectorFrame, YuvColor, YuvView};
 use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::stitch::{CpuExecutor, Executor};
@@ -50,12 +50,13 @@ fn host_ncnn_supports_mixed_sizes_in_both_camera_orders() {
             .map(|(camera, &(width, height))| {
                 (
                     camera,
-                    DetectorFrame::Yuv(YuvView {
-                        y: &[100; 24],
-                        chroma: ChromaPlanes::Nv12 { uv: &[128; 12] },
+                    DetectorFrame::Yuv(YuvView::packed_nv12(
                         width,
                         height,
-                    }),
+                        &[100; 24],
+                        &[128; 12],
+                        YuvColor::default(),
+                    )),
                 )
             })
             .collect();

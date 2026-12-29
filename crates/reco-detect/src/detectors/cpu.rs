@@ -1,33 +1,24 @@
-//! YOLO ONNX detector for ball detection on raw camera frames.
+//! YOLO ONNX detector for object detection on CPU frames.
 //!
-//! Runs a YOLOv26n model exported with end-to-end NMS (output shape `[1, 300, 6]`).
-//! Pre-processing converts YUV camera frames to RGB, letterboxes to the model's
-//! input size, and normalizes to `[0, 1]`. Post-processing maps detections back
-//! to normalized camera coordinates.
-//!
-//! ## Canonical preprocessing spec (all backends must match)
-//!
-//! - **Color**: BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
-//!   training pipeline)
-//! - **Resize**: bilinear interpolation
-//! - **Letterbox**: grey fill at `rgb(114, 114, 114)`, centered
-//! - **Normalize**: divide by 255.0 to `[0, 1]`
-//! - **Layout**: CHW float32, `[1, 3, H, W]`
+//! Runs a YOLO model exported with end-to-end NMS (output shape `[1, N, 6]`).
+//! Preprocessing uses [`CpuPreprocessor`] with the frame's authoritative
+//! [`YuvColor`] metadata (BT.601 / BT.709 / BT.2020, full or limited range,
+//! YUV420P or strided NV12) or packed RGBA input.
 
 use std::path::Path;
 
 use ort::session::Session;
 use ort::value::TensorRef;
-use reco_core::detect::detector::{
-    ChromaPlanes, Detection, Detector, DetectorError, DetectorFrame, YuvView,
-};
+use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame, YuvView};
 use reco_core::geometry::CameraIndex;
+
+use crate::preprocess::{CpuPreprocessor, NormalizeMode, ResizeMode};
 
 use super::postprocess;
 
 /// YOLO-based object detector using ONNX Runtime on CPU.
 ///
-/// Loads an exported YOLO model (`.onnx`) and runs inference on raw camera
+/// Loads an exported YOLO model (`.onnx`) and runs inference on host camera
 /// frames. The model must have end-to-end NMS built in (output shape
 /// `[1, N, 6]` where each detection is `[x1, y1, x2, y2, confidence, class_id]`
 /// in pixel coordinates).
@@ -37,11 +28,7 @@ pub struct CpuYoloDetector {
     confidence_threshold: f32,
     labels: Vec<String>,
     execution_provider: String,
-    /// Pre-allocated preprocess scratch for `3 * input_size * input_size`
-    /// f32 (4.9 MB at sz=640). A fresh allocation per frame is a
-    /// measurable hotspot; this buffer is filled in place and handed
-    /// to `TensorRef::from_array_view` without moving ownership.
-    rgb_chw_buf: Vec<f32>,
+    preprocessor: CpuPreprocessor,
 }
 
 impl CpuYoloDetector {
@@ -63,10 +50,17 @@ impl CpuYoloDetector {
         } = crate::ort_session::create_ort_session(path.as_ref(), labels)?;
         let execution_provider = placement.label;
 
+        let preprocessor = CpuPreprocessor::new(
+            (input_size, input_size),
+            ResizeMode::YOLO_LETTERBOX,
+            NormalizeMode::Scale01,
+        )
+        .map_err(|e| crate::SessionError::UnsupportedModel(e.to_string()))?;
+
         let sz = input_size as usize;
-        let rgb_chw_buf = vec![114.0 / 255.0_f32; 3 * sz * sz];
+        let warmup = vec![114.0 / 255.0_f32; 3 * sz * sz];
         // Provider registration and model loading do not prove its kernels can execute.
-        let input = TensorRef::from_array_view(([1, 3, sz, sz], rgb_chw_buf.as_slice()))?;
+        let input = TensorRef::from_array_view(([1, 3, sz, sz], warmup.as_slice()))?;
         session.run(ort::inputs![input])?;
 
         log::info!(
@@ -84,7 +78,7 @@ impl CpuYoloDetector {
             confidence_threshold,
             labels,
             execution_provider,
-            rgb_chw_buf,
+            preprocessor,
         })
     }
 
@@ -93,185 +87,17 @@ impl CpuYoloDetector {
         self.input_size
     }
 
-    /// Fill `self.rgb_chw_buf` from a raw YUV frame: flat RGB float32 in
-    /// CHW layout, letterboxed to `input_size x input_size`, normalized
-    /// to `[0, 1]`. The buffer is reused across frames so no allocation
-    /// happens per call.
-    ///
-    /// Returns `(scale, pad_x, pad_y)` for mapping detection coordinates
-    /// back to the original frame.
-    fn preprocess(&mut self, frame: &YuvView<'_>) -> Result<(f32, f32, f32), DetectorError> {
-        let crate::letterbox::Letterbox {
-            scale,
-            width: new_w,
-            height: new_h,
-            pad_x,
-            pad_y,
-        } = crate::letterbox::Letterbox::new((frame.width, frame.height), self.input_size)?;
-
-        let sz = self.input_size as usize;
-
-        // Refill grey pad. Resetting the whole buffer is cheaper than
-        // tracking which pixels were last written — at 640×640×3 f32
-        // this is a single ~5 MB contiguous write ~2× / sec at 30 fps
-        // on the detection interval, not per-frame.
-        let grey = 114.0 / 255.0_f32;
-        self.rgb_chw_buf.fill(grey);
-
-        let plane = sz * sz;
-
-        let w_max = frame.width - 1;
-        let h_max = frame.height - 1;
-
-        for dy in 0..new_h {
-            for dx in 0..new_w {
-                // Bilinear interpolation: map destination pixel to
-                // fractional source coordinates, sample 4 neighbors.
-                let src_x = (dx as f32) / scale;
-                let src_y = (dy as f32) / scale;
-                let x0 = (src_x.floor() as u32).min(w_max);
-                let y0 = (src_y.floor() as u32).min(h_max);
-                let x1 = (x0 + 1).min(w_max);
-                let y1 = (y0 + 1).min(h_max);
-                let fx = src_x - src_x.floor();
-                let fy = src_y - src_y.floor();
-
-                let sample_rgb = |sx: u32, sy: u32| -> (f32, f32, f32) {
-                    let y_val = frame.y[(sy * frame.width + sx) as usize] as f32;
-                    let (u_val, v_val) = chroma_sample(frame, sx, sy);
-                    // BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
-                    // training pipeline)
-                    let r = (y_val + 1.402 * (v_val - 128.0)).clamp(0.0, 255.0);
-                    let g = (y_val - 0.344136 * (u_val - 128.0) - 0.714136 * (v_val - 128.0))
-                        .clamp(0.0, 255.0);
-                    let b = (y_val + 1.772 * (u_val - 128.0)).clamp(0.0, 255.0);
-                    (r, g, b)
-                };
-
-                let (r00, g00, b00) = sample_rgb(x0, y0);
-                let (r10, g10, b10) = sample_rgb(x1, y0);
-                let (r01, g01, b01) = sample_rgb(x0, y1);
-                let (r11, g11, b11) = sample_rgb(x1, y1);
-
-                let lerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
-                    a * (1.0 - fx) * (1.0 - fy)
-                        + b * fx * (1.0 - fy)
-                        + c * (1.0 - fx) * fy
-                        + d * fx * fy
-                };
-                let r = lerp(r00, r10, r01, r11);
-                let g = lerp(g00, g10, g01, g11);
-                let b = lerp(b00, b10, b01, b11);
-
-                let ox = (pad_x + dx) as usize;
-                let oy = (pad_y + dy) as usize;
-
-                self.rgb_chw_buf[oy * sz + ox] = r / 255.0;
-                self.rgb_chw_buf[plane + oy * sz + ox] = g / 255.0;
-                self.rgb_chw_buf[2 * plane + oy * sz + ox] = b / 255.0;
-            }
-        }
-
-        Ok((scale, pad_x as f32, pad_y as f32))
-    }
-}
-
-/// Sample chroma (U, V) values at a given pixel position.
-fn chroma_sample(frame: &YuvView<'_>, x: u32, y: u32) -> (f32, f32) {
-    let cx = (x / 2) as usize;
-    let cy = (y / 2) as usize;
-    let cw = (frame.width / 2) as usize;
-
-    match &frame.chroma {
-        ChromaPlanes::Yuv420p { u, v } => {
-            let idx = cy * cw + cx;
-            (u[idx] as f32, v[idx] as f32)
-        }
-        ChromaPlanes::Nv12 { uv } => {
-            // Interleaved: U at even indices, V at odd indices.
-            let idx = cy * (frame.width as usize) + cx * 2;
-            (uv[idx] as f32, uv[idx + 1] as f32)
-        }
-    }
-}
-
-impl CpuYoloDetector {
-    /// CPU YUV preprocessing and inference, preserving inference errors for the caller.
-    fn detect_raw(
-        &mut self,
-        camera: CameraIndex,
-        frame: &YuvView<'_>,
-    ) -> Result<Vec<Detection>, DetectorError> {
-        reco_core::profile_scope!("yolo_detect");
-
-        let (scale, pad_x, pad_y) = {
-            reco_core::profile_scope!("yolo_preprocess");
-            self.preprocess(frame)?
-        };
-
-        let sz = self.input_size as usize;
-        let input_tensor =
-            TensorRef::from_array_view(([1, 3, sz, sz], self.rgb_chw_buf.as_slice()))
-                .map_err(|e| DetectorError::InferenceFailed(format!("tensor build: {e}")))?;
-
-        let outputs = {
-            reco_core::profile_scope!("yolo_inference");
-            self.session
-                .run(ort::inputs![input_tensor])
-                .map_err(|e| DetectorError::InferenceFailed(format!("ort run: {e}")))?
-        };
-
-        // Borrow the output tensor's backing buffer instead of cloning
-        // it into a Vec. `outputs` owns it; postprocess finishes before
-        // the drop below.
-        let (shape, slice) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| DetectorError::InferenceFailed(format!("output extract: {e}")))?;
-        let n = super::detection_count(shape)?;
-
-        let detections = postprocess(
-            slice,
-            n,
-            camera,
-            self.confidence_threshold,
-            scale,
-            pad_x,
-            pad_y,
-            frame.width,
-            frame.height,
-        );
-        drop(outputs);
-
-        super::log_detections("", camera, &detections, &self.labels);
-
-        Ok(detections)
-    }
-
-    fn detect_preprocessed(
+    fn run_tensor(
         &mut self,
         camera: CameraIndex,
         data: &[f32],
-        input_size: u32,
+        scale: f32,
+        pad_x: f32,
+        pad_y: f32,
         src_width: u32,
         src_height: u32,
     ) -> Result<Vec<Detection>, DetectorError> {
-        reco_core::profile_scope!("yolo_detect_preprocessed");
-
-        if input_size != self.input_size {
-            return Err(DetectorError::InferenceFailed(
-                "preprocessed tensor dimensions do not match the model".into(),
-            ));
-        }
-        let layout = crate::letterbox::Letterbox::new((src_width, src_height), input_size)?;
-        let sz = input_size as usize;
-        let expected = self.rgb_chw_buf.len();
-        if data.len() != expected {
-            return Err(DetectorError::InferenceFailed(format!(
-                "PreprocessedChw: expected {expected} floats, got {}",
-                data.len()
-            )));
-        }
-
+        let sz = self.input_size as usize;
         let input_tensor = TensorRef::from_array_view(([1, 3, sz, sz], data))
             .map_err(|e| DetectorError::InferenceFailed(format!("tensor build: {e}")))?;
 
@@ -292,15 +118,137 @@ impl CpuYoloDetector {
             n,
             camera,
             self.confidence_threshold,
-            layout.scale,
-            layout.pad_x as f32,
-            layout.pad_y as f32,
+            scale,
+            pad_x,
+            pad_y,
             src_width,
             src_height,
         );
         drop(outputs);
 
+        super::log_detections("", camera, &detections, &self.labels);
         Ok(detections)
+    }
+
+    /// CPU YUV preprocessing and inference, preserving inference errors for the caller.
+    fn detect_raw(
+        &mut self,
+        camera: CameraIndex,
+        frame: &YuvView<'_>,
+    ) -> Result<Vec<Detection>, DetectorError> {
+        reco_core::profile_scope!("yolo_detect");
+
+        let (tensor, xf) = {
+            reco_core::profile_scope!("yolo_preprocess");
+            self.preprocessor.preprocess_yuv(frame)?
+        };
+        let sz = self.input_size as usize;
+        let input_tensor = TensorRef::from_array_view(([1, 3, sz, sz], tensor))
+            .map_err(|e| DetectorError::InferenceFailed(format!("tensor build: {e}")))?;
+
+        let outputs = {
+            reco_core::profile_scope!("yolo_inference");
+            self.session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| DetectorError::InferenceFailed(format!("ort run: {e}")))?
+        };
+
+        let (shape, slice) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| DetectorError::InferenceFailed(format!("output extract: {e}")))?;
+        let n = super::detection_count(shape)?;
+
+        let detections = postprocess(
+            slice,
+            n,
+            camera,
+            self.confidence_threshold,
+            xf.scale_x,
+            xf.pad_x as f32,
+            xf.pad_y as f32,
+            frame.width,
+            frame.height,
+        );
+        drop(outputs);
+
+        super::log_detections("", camera, &detections, &self.labels);
+        Ok(detections)
+    }
+
+    fn detect_rgba(
+        &mut self,
+        camera: CameraIndex,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<Detection>, DetectorError> {
+        reco_core::profile_scope!("yolo_detect_rgba");
+        let (tensor, xf) = self.preprocessor.preprocess_rgba(data, width, height)?;
+        let sz = self.input_size as usize;
+        let input_tensor = TensorRef::from_array_view(([1, 3, sz, sz], tensor))
+            .map_err(|e| DetectorError::InferenceFailed(format!("tensor build: {e}")))?;
+
+        let outputs = {
+            reco_core::profile_scope!("yolo_inference");
+            self.session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| DetectorError::InferenceFailed(format!("ort run: {e}")))?
+        };
+
+        let (shape, slice) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| DetectorError::InferenceFailed(format!("output extract: {e}")))?;
+        let n = super::detection_count(shape)?;
+
+        let detections = postprocess(
+            slice,
+            n,
+            camera,
+            self.confidence_threshold,
+            xf.scale_x,
+            xf.pad_x as f32,
+            xf.pad_y as f32,
+            width,
+            height,
+        );
+        drop(outputs);
+        super::log_detections("", camera, &detections, &self.labels);
+        Ok(detections)
+    }
+
+    fn detect_preprocessed(
+        &mut self,
+        camera: CameraIndex,
+        data: &[f32],
+        input_size: u32,
+        src_width: u32,
+        src_height: u32,
+    ) -> Result<Vec<Detection>, DetectorError> {
+        reco_core::profile_scope!("yolo_detect_preprocessed");
+
+        if input_size != self.input_size {
+            return Err(DetectorError::InferenceFailed(
+                "preprocessed tensor dimensions do not match the model".into(),
+            ));
+        }
+        let layout = crate::letterbox::Letterbox::new((src_width, src_height), input_size)?;
+        let expected = 3 * (input_size as usize) * (input_size as usize);
+        if data.len() != expected {
+            return Err(DetectorError::InferenceFailed(format!(
+                "PreprocessedChw: expected {expected} floats, got {}",
+                data.len()
+            )));
+        }
+
+        self.run_tensor(
+            camera,
+            data,
+            layout.scale,
+            layout.pad_x as f32,
+            layout.pad_y as f32,
+            src_width,
+            src_height,
+        )
     }
 }
 
@@ -320,6 +268,11 @@ impl Detector for CpuYoloDetector {
     ) -> Result<Vec<Detection>, DetectorError> {
         match frame {
             DetectorFrame::Yuv(raw) => self.detect_raw(camera, raw),
+            DetectorFrame::Rgba {
+                data,
+                width,
+                height,
+            } => self.detect_rgba(camera, data, *width, *height),
             DetectorFrame::PreprocessedChw {
                 data,
                 input_size,
@@ -350,6 +303,7 @@ pub(crate) fn parse_onnx_names(session: &Session) -> Option<Vec<String>> {
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod tests {
     use super::*;
+    use reco_core::render::color::{YuvColor, YuvMatrix};
 
     #[test]
     fn preprocessed_coordinates_match_integer_padding_when_shapes_alternate() {
@@ -374,12 +328,17 @@ mod tests {
             assert!((detections[0].confidence - 0.75).abs() < 1e-5);
             let y = vec![200; (size.0 * size.1) as usize];
             let uv = vec![128; (size.0 * size.1 / 2) as usize];
-            let raw = YuvView {
-                y: &y,
-                chroma: ChromaPlanes::Nv12 { uv: &uv },
-                width: size.0,
-                height: size.1,
-            };
+            let raw = YuvView::packed_nv12(
+                size.0,
+                size.1,
+                &y,
+                &uv,
+                YuvColor {
+                    matrix: YuvMatrix::Bt709,
+                    full_range: true,
+                    ..YuvColor::default()
+                },
+            );
             let raw_detections = detector.detect_raw(camera, &raw).unwrap();
             assert_eq!(raw_detections.len(), 1);
             assert!((raw_detections[0].center_x - expected.0).abs() < 1e-6);

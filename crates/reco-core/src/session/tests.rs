@@ -369,7 +369,7 @@ impl Detector for TestDetector {
         frame: &DetectorFrame<'_>,
     ) -> Result<Vec<Detection>, DetectorError> {
         let marker = match frame {
-            DetectorFrame::Yuv(v) => v.y[0],
+            DetectorFrame::Yuv(v) => v.y_plane()[0],
             _ => 255,
         };
         let call = self.count;
@@ -1631,11 +1631,13 @@ fn host_session_run_preview_and_cpu_detection_apply_four_way_rotations() {
                 return Err(DetectorError::UnsupportedFrameKind);
             };
             let (w, h) = (v.width as usize, v.height as usize);
+            let y = v.y_plane();
+            let ys = v.y_stride();
             let corners = [
-                v.y[(h / 4) * w + (w / 4)],
-                v.y[(h / 4) * w + (3 * w / 4)],
-                v.y[(3 * h / 4) * w + (w / 4)],
-                v.y[(3 * h / 4) * w + (3 * w / 4)],
+                y[(h / 4) * ys + (w / 4)],
+                y[(h / 4) * ys + (3 * w / 4)],
+                y[(3 * h / 4) * ys + (w / 4)],
+                y[(3 * h / 4) * ys + (3 * w / 4)],
             ];
             self.0.lock().unwrap().push((v.width, v.height, corners));
             Ok(Vec::new())
@@ -4392,7 +4394,7 @@ fn run_loop_subtracts_source_replay_from_source_wait_and_propagates_upstream_sta
 
 #[test]
 fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() {
-    use crate::detect::detector::{ChromaPlanes, YuvView};
+    use crate::detect::detector::{YuvColor, YuvView};
     use crate::log_throttle::{LogThrottle, ThrottleEmission};
 
     struct ScriptedDetector {
@@ -4424,12 +4426,13 @@ fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() 
 
     let img = nv12_img((W, H), 16);
     let make_view = || {
-        DetectorFrame::Yuv(YuvView {
-            y: img.y_plane(),
-            chroma: ChromaPlanes::Nv12 { uv: img.uv_plane() },
-            width: W,
-            height: H,
-        })
+        DetectorFrame::Yuv(YuvView::packed_nv12(
+            W,
+            H,
+            img.y_plane(),
+            img.uv_plane(),
+            YuvColor::default(),
+        ))
     };
 
     // Camera 0 fails 3 times while camera 1 succeeds each frame.
@@ -4690,7 +4693,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
             frame: &DetectorFrame<'_>,
         ) -> Result<Vec<Detection>, DetectorError> {
             let luma = match frame {
-                DetectorFrame::Yuv(y) => y.y[0],
+                DetectorFrame::Yuv(y) => y.y_plane()[0],
                 _ => return Err(DetectorError::UnsupportedFrameKind),
             };
             Ok(vec![Detection {
@@ -5092,7 +5095,7 @@ fn packet_ring_lookahead_matches_in_memory_and_handles_vbr_burst_and_cancel() {
             frame: &DetectorFrame<'_>,
         ) -> Result<Vec<Detection>, DetectorError> {
             let luma = match frame {
-                DetectorFrame::Yuv(y) => y.y[0],
+                DetectorFrame::Yuv(y) => y.y_plane()[0],
                 _ => return Err(DetectorError::UnsupportedFrameKind),
             };
             Ok(vec![Detection {
@@ -5815,7 +5818,7 @@ fn session_pose_caching_invalidates_across_calibration_resize_and_mode_edits() {
 
 #[test]
 fn session_external_strided_nv12_source_matches_packed_and_releases_buffers() {
-    use crate::detect::detector::{ChromaPlanes, DetectorFrame};
+    use crate::detect::detector::{DetectorFrame, YuvPlanes};
     use crate::source::Nv12PlaneBuffer;
 
     struct ExternalBuf {
@@ -5865,13 +5868,19 @@ fn session_external_strided_nv12_source_matches_packed_and_releases_buffers() {
             let DetectorFrame::Yuv(view) = frame else {
                 panic!("expected Yuv detector frame");
             };
-            let ChromaPlanes::Nv12 { uv } = view.chroma else {
-                panic!("expected Nv12 chroma");
+            let YuvPlanes::Nv12(nv12) = view.planes else {
+                panic!("expected Nv12 planes");
             };
-            self.0
-                .lock()
-                .unwrap()
-                .push((camera, view.y.to_vec(), uv.to_vec()));
+            let (w, h) = (view.width as usize, view.height as usize);
+            let mut y_rows = Vec::with_capacity(w * h);
+            for r in 0..h {
+                y_rows.extend_from_slice(&nv12.y[r * nv12.y_stride..r * nv12.y_stride + w]);
+            }
+            let mut uv_rows = Vec::with_capacity(w * (h / 2));
+            for r in 0..(h / 2) {
+                uv_rows.extend_from_slice(&nv12.uv[r * nv12.uv_stride..r * nv12.uv_stride + w]);
+            }
+            self.0.lock().unwrap().push((camera, y_rows, uv_rows));
             Ok(Vec::new())
         }
     }
