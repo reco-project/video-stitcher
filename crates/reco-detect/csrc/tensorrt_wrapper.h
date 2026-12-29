@@ -21,14 +21,18 @@ int trt_get_binding_dims(void* engine, int index, int64_t* dims, int capacity);
 int trt_binding_is_linear_device(void* engine, int index);
 // Returns TensorRT DataType enum value (0=FLOAT, 1=HALF, 2=INT8, 3=INT32)
 int trt_get_binding_data_type(void* engine, int index);
+// Returns a version-independent dtype code (0=F32, 1=F16, 2=U8, 3=I32, 4=I64, -1=unsupported).
+int trt_get_binding_dtype_code(void* engine, int index);
 
 // Inference
 int trt_enqueue_v2(void* context, void** bindings, void* stream);
+int trt_enqueue_checked(void* context, void** bindings, int nb_bindings, void* stream);
 
 // CUDA helpers
 int trt_cuda_malloc(void** ptr, size_t size);
 void trt_cuda_free(void* ptr);
 int trt_cuda_memset(void* ptr, int value, size_t size, void* stream);
+int trt_cuda_memcpy_h2d(void* dst, const void* src, size_t size, void* stream);
 int trt_cuda_memcpy_d2h(void* dst, const void* src, size_t size, void* stream);
 
 // Cleanup

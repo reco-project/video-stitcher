@@ -1,6 +1,7 @@
 //! Real NCNN tensor and inference regressions, using tiny generated models.
 
 use super::*;
+use reco_core::detect::detector::YuvView;
 
 fn model(param: &str, weights: &[f32]) -> tempfile::TempDir {
     let model = tempfile::tempdir().unwrap();
@@ -19,46 +20,33 @@ fn detector() -> NcnnYoloDetector {
 }
 
 #[test]
-fn preprocess_preserves_aspect_and_integer_padding() {
-    let mut detector = detector();
-    let full_bt709 = reco_core::detect::detector::YuvColor {
-        full_range: true,
-        ..Default::default()
-    };
-    for (width, height, content, offset) in [
-        (6, 4, (8, 5), (0, 1)),
-        (4, 6, (5, 8), (1, 0)),
-        (8, 8, (8, 8), (0, 0)),
-    ] {
-        for planar in [false, true] {
-            let uv_data = [148u8, 168u8].repeat(16);
-            let frame = if planar {
-                YuvView::packed_yuv420p(
-                    width, height, &[100; 64], &[148; 16], &[168; 16], full_bt709,
-                )
-            } else {
-                YuvView::packed_nv12(width, height, &[100; 64], &uv_data, full_bt709)
-            };
-            let (mat, _) = detector.preprocess(&frame).unwrap();
-            // 8x8 float planes are aligned, so channel stride equals pixel count.
-            let tensor = unsafe { std::slice::from_raw_parts(ncnn_mat_get_data(mat.0), 3 * 64) };
-            for (channel, rgb) in [163.0_f32, 78.0, 137.0].into_iter().enumerate() {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        let inside = x >= offset.0
-                            && x < offset.0 + content.0
-                            && y >= offset.1
-                            && y < offset.1 + content.1;
-                        let expected = if inside { rgb } else { 114.0 } / 255.0;
-                        assert!(
-                            (tensor[channel * 64 + y * 8 + x] - expected).abs() < 1e-2,
-                            "{width}x{height}, planar={planar}, channel={channel}, ({x},{y})"
-                        );
-                    }
-                }
-            }
-        }
-    }
+fn ncnn_session_runs_portable_3d_tensor_roundtrip() {
+    let dir = model(
+        "7767517\n2 2\nInput input 0 1 in0\nSplit output 1 1 in0 out0\n",
+        &[],
+    );
+    // Odd spatial size (5x5 = 25 floats, not 16-byte aligned) exercises NCNN `cstep` channel padding.
+    let mut session = NcnnSession::load(
+        dir.path(),
+        vec![TensorSpec {
+            name: "in0".into(),
+            dtype: DType::F32,
+            shape: vec![1, 3, 5, 5],
+        }],
+        vec![TensorSpec {
+            name: "out0".into(),
+            dtype: DType::F32,
+            shape: vec![3, 5, 5],
+        }],
+        2,
+    )
+    .unwrap();
+    let input_vals: Vec<f32> = (0..75).map(|i| i as f32 * 0.25).collect();
+    let view = TensorView::f32(&[1, 3, 5, 5], &input_vals).unwrap();
+    let outputs = session.run(&[("in0", view)]).unwrap();
+    let out = outputs.get("out0").unwrap();
+    assert_eq!(out.shape(), &[3, 5, 5]);
+    assert_eq!(out.data().as_f32().unwrap(), input_vals.as_slice());
 }
 
 #[test]
@@ -79,9 +67,8 @@ fn repeated_inference() {
 }
 
 #[test]
-fn alternating_cameras_recover_coordinates_and_reuse_rgb_storage() {
+fn alternating_cameras_recover_coordinates() {
     let mut detector = detector();
-    let mut allocation = None;
     for _ in 0..8 {
         for (camera, width, height, center, extent) in [
             (2, 8, 8, (0.5, 0.5), (0.25, 0.25)),
@@ -107,8 +94,6 @@ fn alternating_cameras_recover_coordinates_and_reuse_rgb_storage() {
             ] {
                 assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
             }
-            let current = (detector.rgb.as_ptr(), detector.rgb.capacity());
-            assert_eq!(*allocation.get_or_insert(current), current);
         }
     }
 }
@@ -166,21 +151,35 @@ fn inference_error_paths_release_native_resources() {
     for param in [
         "7767517\n2 2\nInput input 0 1 wrong_input\nSplit output 1 1 wrong_input out0\n",
         "7767517\n2 2\nInput input 0 1 in0\nSplit output 1 1 in0 wrong_output\n",
-        "7767517\n2 2\nInput input 0 1 in0\nSplit output 1 1 in0 out0\n",
     ] {
         let model = model(param, &[]);
-        let mut detector = NcnnYoloDetector::new(model.path(), 8, 0.25, vec![]).unwrap();
+        assert!(NcnnYoloDetector::new(model.path(), 8, 0.25, vec![]).is_err());
+        let mut session = NcnnSession::load(
+            model.path(),
+            vec![TensorSpec {
+                name: "in0".into(),
+                dtype: DType::F32,
+                shape: vec![1, 3, 8, 8],
+            }],
+            vec![TensorSpec {
+                name: "out0".into(),
+                dtype: DType::F32,
+                shape: vec![-1, -1],
+            }],
+            2,
+        )
+        .unwrap();
+        let zeros = vec![0.0f32; 3 * 8 * 8];
+        let view = TensorView::f32(&[1, 3, 8, 8], &zeros).unwrap();
         for _ in 0..4 {
-            let frame = DetectorFrame::Yuv(YuvView::packed_nv12(
-                6,
-                4,
-                &[100; 24],
-                &[128; 12],
-                Default::default(),
-            ));
-            assert!(detector.detect(0, &frame).is_err());
+            assert!(session.run(&[("in0", view)]).is_err());
         }
     }
+    let wrong_rank = model(
+        "7767517\n2 2\nInput input 0 1 in0\nSplit output 1 1 in0 out0\n",
+        &[],
+    );
+    assert!(NcnnYoloDetector::new(wrong_rank.path(), 8, 0.25, vec![]).is_err());
 }
 
 #[test]
@@ -223,18 +222,8 @@ fn invalid_output_shape_is_reported() {
         "7767517\n2 2\nInput input 0 1 in0\nMemoryData output 0 1 out0 0=1 1=4\n",
         &[4.0, 4.0, 2.0, 2.0],
     );
-    let mut detector = NcnnYoloDetector::new(model.path(), 8, 0.25, vec![]).unwrap();
-    let error = detector
-        .detect(
-            0,
-            &DetectorFrame::Yuv(YuvView::packed_nv12(
-                6,
-                4,
-                &[100; 24],
-                &[128; 12],
-                Default::default(),
-            )),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("classes"));
+    let error = NcnnYoloDetector::new(model.path(), 8, 0.25, vec![])
+        .err()
+        .expect("warmup must reject invalid YOLO output feature count");
+    assert!(error.to_string().contains("feature count"), "{error}");
 }

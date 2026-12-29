@@ -40,28 +40,10 @@
       "summary": "ONNX Runtime CUDA execution provider with fused GPU NV12/P010 preprocessing on NVIDIA GPUs."
     },
     {
-      "id": "ort-coreml",
-      "name": "CoreML",
-      "runtime": "ONNX Runtime",
-      "priority": 3,
-      "platforms": [
-        "macos"
-      ],
-      "cargo_feature": "coreml",
-      "gpu_accelerated": true,
-      "zero_copy_inputs": [
-        "metal"
-      ],
-      "model_formats": [
-        ".onnx"
-      ],
-      "summary": "ONNX Runtime CoreML execution provider paired with Metal compute preprocessing for `.onnx` models on macOS."
-    },
-    {
       "id": "ort-directml",
       "name": "DirectML",
       "runtime": "ONNX Runtime",
-      "priority": 4,
+      "priority": 3,
       "platforms": [
         "windows"
       ],
@@ -73,13 +55,13 @@
       "model_formats": [
         ".onnx"
       ],
-      "summary": "ONNX Runtime DirectML execution provider enabled by default on Windows builds without TensorRT/CUDA EPs; pairs with wgpu GPU preprocessing."
+      "summary": "ONNX Runtime DirectML execution provider on Windows (adapter-matched or HighPerformance) paired with wgpu GPU preprocessing."
     },
     {
       "id": "ort-cpu",
       "name": "CPU",
       "runtime": "ONNX Runtime",
-      "priority": 5,
+      "priority": 4,
       "platforms": [
         "linux",
         "macos",
@@ -112,7 +94,7 @@
       "model_formats": [
         ".engine"
       ],
-      "summary": "Direct TensorRT engine runtime without ONNX Runtime dependency; supports CUDA and Jetson NVMM zero-copy inputs."
+      "summary": "Direct TensorRT engine runtime without ONNX Runtime dependency; supports multi-tensor, CUDA, and Jetson NVMM inputs."
     },
     {
       "id": "coreml-native",
@@ -120,17 +102,19 @@
       "runtime": "CoreML (native)",
       "priority": 1,
       "platforms": [
-        "macos"
+        "macos",
+        "ios"
       ],
-      "cargo_feature": "ort",
+      "cargo_feature": "coreml",
       "gpu_accelerated": true,
       "zero_copy_inputs": [
         "metal"
       ],
       "model_formats": [
-        ".mlmodelc"
+        ".mlmodelc",
+        ".mlpackage"
       ],
-      "summary": "Native Apple CoreML execution for compiled `.mlmodelc` models fed by Metal compute preprocessing on macOS."
+      "summary": "Standalone native Apple CoreML execution for `.mlmodelc` and cached-compiled `.mlpackage` models with Metal preprocessing."
     },
     {
       "id": "ncnn",
@@ -139,8 +123,7 @@
       "priority": 1,
       "platforms": [
         "linux",
-        "macos",
-        "windows"
+        "macos"
       ],
       "cargo_feature": "ncnn",
       "gpu_accelerated": false,

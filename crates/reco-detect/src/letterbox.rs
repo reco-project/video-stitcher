@@ -6,12 +6,12 @@ use reco_core::detect::detector::DetectorError;
 pub(crate) struct Letterbox {
     pub scale: f32,
     #[cfg_attr(
-        not(any(feature = "ncnn", all(feature = "gpu", target_os = "macos"), test)),
+        not(any(all(feature = "gpu", target_os = "macos"), test)),
         allow(dead_code)
     )]
     pub width: u32,
     #[cfg_attr(
-        not(any(feature = "ncnn", all(feature = "gpu", target_os = "macos"), test)),
+        not(any(all(feature = "gpu", target_os = "macos"), test)),
         allow(dead_code)
     )]
     pub height: u32,

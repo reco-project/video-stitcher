@@ -50,9 +50,32 @@ impl CudaBuffer {
         })
     }
 
-    pub fn copy_to_host(&self, data: &mut [f32], stream: &CudaStream) -> Result<()> {
-        if size_of_val(data) != self.bytes {
-            return Err("TensorRT output buffer size mismatch".into());
+    pub fn copy_from_host_bytes(&self, data: &[u8], stream: &CudaStream) -> Result<()> {
+        if data.len() != self.bytes {
+            return Err(format!(
+                "TensorRT input buffer size mismatch: got {} bytes, expected {}",
+                data.len(),
+                self.bytes
+            )
+            .into());
+        }
+        let _ctx = CudaContextGuard::push_primary()?;
+        let result = check("cudaMemcpyAsync H2D", unsafe {
+            sys::trt_cuda_memcpy_h2d(self.ptr, data.as_ptr().cast(), self.bytes, stream.as_raw())
+        });
+        // Synchronize before returning so borrowed pageable host buffers stay valid.
+        let completion = stream.synchronize().map_err(Into::into);
+        result.and(completion)
+    }
+
+    pub fn copy_to_host_bytes(&self, data: &mut [u8], stream: &CudaStream) -> Result<()> {
+        if data.len() != self.bytes {
+            return Err(format!(
+                "TensorRT output buffer size mismatch: got {} bytes, expected {}",
+                data.len(),
+                self.bytes
+            )
+            .into());
         }
         let _ctx = CudaContextGuard::push_primary()?;
         let result = check("cudaMemcpyAsync D2H", unsafe {
@@ -66,6 +89,10 @@ impl CudaBuffer {
         // The borrowed host storage cannot be released with a transfer in flight.
         let completion = stream.synchronize().map_err(Into::into);
         result.and(completion)
+    }
+
+    pub fn copy_to_host(&self, data: &mut [f32], stream: &CudaStream) -> Result<()> {
+        self.copy_to_host_bytes(bytemuck::cast_slice_mut(data), stream)
     }
 }
 

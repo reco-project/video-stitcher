@@ -17,13 +17,13 @@ path = "src/main.rs"
 # pre-refactor behavior. Jetson / custom builds opt out via
 # `--no-default-features --features autocam,tensorrt-native,...`
 # so the prebuilt ort-sys (glibc-sensitive) isn't pulled.
-default = ["autocam", "ort"]
+default = ["autocam", "ort", "coreml"]
 autocam = ["dep:reco-autocam"]
 detectors = ["autocam", "reco-autocam/detectors"]
 ort = ["detectors", "reco-autocam/ort"]
 cuda = ["ort", "reco-autocam/cuda"]
 tensorrt = ["ort", "reco-autocam/tensorrt"]
-coreml = ["ort", "reco-autocam/coreml"]
+coreml = ["detectors", "reco-autocam/coreml"]
 directml = ["ort", "reco-autocam/directml"]
 load-dynamic = ["ort", "reco-autocam/load-dynamic"]
 tensorrt-native = ["detectors", "reco-autocam/tensorrt-native"]

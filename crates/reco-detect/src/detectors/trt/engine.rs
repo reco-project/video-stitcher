@@ -3,6 +3,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 
+use reco_core::detect::inference::{DType, TensorSpec};
 use reco_interop::cuda::{CudaContextGuard, CudaStream};
 
 use super::{Result, sys};
@@ -11,8 +12,68 @@ pub(super) struct BindingInfo {
     pub name: String,
     pub is_input: bool,
     pub dims: Vec<i64>,
+    /// Version-independent dtype code from `trt_get_binding_dtype_code`:
+    /// `0 = F32, 1 = F16, 2 = U8, 3 = I32, 4 = I64`.
     pub data_type: i32,
     pub linear_device: bool,
+}
+
+impl BindingInfo {
+    pub fn core_dtype(&self) -> Result<DType> {
+        match self.data_type {
+            0 => Ok(DType::F32),
+            1 => Ok(DType::F16),
+            2 => Ok(DType::U8),
+            3 => Ok(DType::I32),
+            4 => Ok(DType::I64),
+            5 => Ok(DType::I8),
+            other => Err(format!(
+                "unsupported TensorRT data type code {other} for binding '{}'",
+                self.name
+            )
+            .into()),
+        }
+    }
+
+    pub fn static_shape_and_bytes(&self) -> Result<(Vec<usize>, DType, usize)> {
+        if !self.linear_device {
+            return Err(format!(
+                "TensorRT binding '{}' must be linear device memory",
+                self.name
+            )
+            .into());
+        }
+        let dtype = self.core_dtype()?;
+        if self.dims.is_empty() {
+            return Err(format!("TensorRT binding '{}' has zero rank", self.name).into());
+        }
+        let mut shape = Vec::with_capacity(self.dims.len());
+        let mut elems = 1usize;
+        for &d in &self.dims {
+            let dim = usize::try_from(d).ok().filter(|&v| v > 0).ok_or_else(|| {
+                format!(
+                    "TensorRT binding '{}' requires static positive dimensions, got {:?}",
+                    self.name, self.dims
+                )
+            })?;
+            elems = elems.checked_mul(dim).ok_or_else(|| {
+                format!("TensorRT binding '{}' element count overflow", self.name)
+            })?;
+            shape.push(dim);
+        }
+        let bytes = elems
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| format!("TensorRT binding '{}' byte size overflow", self.name))?;
+        Ok((shape, dtype, bytes))
+    }
+
+    pub fn to_tensor_spec(&self) -> Result<TensorSpec> {
+        Ok(TensorSpec {
+            name: self.name.clone(),
+            dtype: self.core_dtype()?,
+            shape: self.dims.clone(),
+        })
+    }
 }
 
 pub(super) struct ModelLayout {
@@ -102,8 +163,8 @@ impl TrtEngine {
 
     pub fn bindings(&self) -> Result<Vec<BindingInfo>> {
         let count = unsafe { sys::trt_get_nb_bindings(self.engine) };
-        if count != 2 {
-            return Err("TensorRT detector requires exactly two bindings".into());
+        if count <= 0 {
+            return Err("TensorRT engine declares no bindings".into());
         }
         (0..count)
             .map(|index| {
@@ -130,7 +191,7 @@ impl TrtEngine {
                     name,
                     is_input: unsafe { sys::trt_binding_is_input(self.engine, index) } != 0,
                     dims: dims[..count as usize].to_vec(),
-                    data_type: unsafe { sys::trt_get_binding_data_type(self.engine, index) },
+                    data_type: unsafe { sys::trt_get_binding_dtype_code(self.engine, index) },
                     linear_device: unsafe { sys::trt_binding_is_linear_device(self.engine, index) }
                         != 0,
                 })
@@ -168,14 +229,17 @@ pub(super) struct TrtContext {
 unsafe impl Send for TrtContext {}
 
 impl TrtContext {
-    // Both buffers must match the validated bindings and outlive the queued inference.
+    // All binding pointers must match the engine's binding table and outlive queued inference.
     pub unsafe fn enqueue(
         &mut self,
-        bindings: &mut [*mut c_void; 2],
+        bindings: &mut [*mut c_void],
         stream: &CudaStream,
     ) -> Result<()> {
+        let nb = i32::try_from(bindings.len()).map_err(|_| "TensorRT binding count exceeds i32")?;
         let _ctx = CudaContextGuard::push_primary()?;
-        if unsafe { sys::trt_enqueue_v2(self.ptr, bindings.as_mut_ptr(), stream.as_raw()) } != 0 {
+        if unsafe { sys::trt_enqueue_checked(self.ptr, bindings.as_mut_ptr(), nb, stream.as_raw()) }
+            != 0
+        {
             return Err("TensorRT enqueue failed".into());
         }
         Ok(())

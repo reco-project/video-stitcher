@@ -539,6 +539,20 @@ impl Session {
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             NativeFrameSet::Metal(cams) => {
+                if self
+                    .detector
+                    .as_ref()
+                    .is_some_and(|d| d.prefers_wgpu_nv12())
+                    && let Some(exec) = self.executor.gpu_mut()
+                {
+                    let gpu_ctx = exec.gpu.clone();
+                    let imported = exec
+                        .importer
+                        .import_metal_frame(&gpu_ctx, cams)
+                        .map_err(SessionError::ZeroCopy)?;
+                    let views = imported.views();
+                    return self.run_wgpu_nv12_detection(&views, capture_times_us);
+                }
                 let frames: Vec<_> = cams
                     .iter()
                     .enumerate()
@@ -579,7 +593,7 @@ impl Session {
         }
     }
 
-    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+    #[cfg(feature = "gpu")]
     pub(super) fn run_wgpu_nv12_detection(
         &mut self,
         views: &[(wgpu::TextureView, wgpu::TextureView)],

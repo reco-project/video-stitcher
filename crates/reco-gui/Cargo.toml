@@ -16,7 +16,7 @@ path = "src/main.rs"
 # Default gives ort CPU detection, matching pre-refactor behavior.
 # Jetson / custom builds opt out via --no-default-features +
 # explicit backend (tensorrt-native, ncnn).
-default = ["autocam", "ort"]
+default = ["autocam", "ort", "coreml"]
 autocam = ["dep:reco-autocam"]
 ort = ["autocam", "reco-autocam/ort"]
 cuda = ["autocam", "reco-autocam/cuda"]

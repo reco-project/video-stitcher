@@ -79,6 +79,10 @@ jobs:
         run: |
           cargo clippy -p reco-io --all-targets --no-default-features -- -D warnings
           cargo clippy -p reco-io --all-targets --no-default-features --features ffmpeg,gstreamer,profiling -- -D warnings
+      - name: Clippy (reco-detect wgpu-free ORT)
+        run: |
+          cargo clippy -p reco-detect --all-targets --no-default-features -- -D warnings
+          cargo clippy -p reco-detect --all-targets --no-default-features --features ort -- -D warnings
       - name: Clippy (reco-autocam control-only)
         run: cargo clippy -p reco-autocam --all-targets --no-default-features --features profiling -- -D warnings
       - name: Clippy (reco-autocam detector adapters)
@@ -180,6 +184,17 @@ jobs:
             echo "Host I/O unexpectedly enables wgpu" >&2
             exit 1
           fi
+      - name: Run tests (reco-detect wgpu-free)
+        run: |
+          cargo test -p reco-detect --no-default-features
+          cargo test -p reco-detect --no-default-features --features ort
+          detect_graph="$(cargo tree -p reco-detect --no-default-features --features ort -e normal --prefix none)"
+          for forbidden in "wgpu v" "pollster v" "ash v" "metal v" "foreign-types v"; do
+            if [[ "$detect_graph" == *"$forbidden"* ]]; then
+              echo "wgpu-free reco-detect unexpectedly enables $forbidden" >&2
+              exit 1
+            fi
+          done
       - name: Run tests (reco-autocam control-only)
         run: |
           cargo test -p reco-autocam --no-default-features --features profiling
@@ -311,10 +326,14 @@ jobs:
         run: cargo check -p reco-core
       - name: Check reco-core (profiling)
         run: cargo check -p reco-core --features profiling
+      - name: Check reco-detect (directml)
+        run: cargo check -p reco-detect --features directml
       - name: Check full CLI
         run: cargo check -p reco-cli
       - name: Check reco-gui (macOS Metal path)
         run: cargo check -p reco-gui
+      - name: Check reco-detect (coreml standalone, no ort)
+        run: cargo check -p reco-detect --no-default-features --features coreml
       - name: Check reco-detect (coreml + load-dynamic)
         run: cargo check -p reco-detect --features coreml,load-dynamic
 
@@ -340,6 +359,8 @@ jobs:
         run: cargo check -p reco-core
       - name: Check reco-core (profiling)
         run: cargo check -p reco-core --features profiling
+      - name: Check reco-detect (directml)
+        run: cargo check -p reco-detect --features directml
 
   check-windows-arm:
     name: Check (Windows ARM64)

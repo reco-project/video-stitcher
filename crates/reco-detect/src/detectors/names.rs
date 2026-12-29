@@ -1,6 +1,9 @@
 //! Shared YOLO class-name metadata parsers (ONNX and CoreML `.mlmodelc`).
 
-#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[cfg(any(
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios")),
+    test
+))]
 use std::path::Path;
 
 /// Maximum class count accepted when building a dense label vector.
@@ -17,6 +20,46 @@ const MAX_CLASS_COUNT: usize = 10_000;
 /// Typical ONNX `names` strings and CoreML `metadata.json` files are a few KiB;
 /// capping before deserialization bounds memory on untrusted model metadata.
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// Maximum spatial dimension accepted from model `imgsz` metadata.
+#[cfg(any(feature = "ort", test))]
+const MAX_IMGSZ_DIM: u32 = 16_384;
+
+/// Parse Ultralytics-style `imgsz` metadata (`"[H, W]"` or `"S"`) into `(width, height)`.
+#[cfg(any(feature = "ort", test))]
+pub(crate) fn parse_imgsz_string(raw: &str) -> Option<(u32, u32)> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if let Ok(side) = s.parse::<u32>() {
+        return (side > 0 && side <= MAX_IMGSZ_DIM).then_some((side, side));
+    }
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| s.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')))?;
+    let mut parts = inner.split(',').map(str::trim).filter(|p| !p.is_empty());
+    let h = parts.next()?.parse::<u32>().ok()?;
+    let w = match parts.next() {
+        Some(raw_w) => raw_w.parse::<u32>().ok()?,
+        None => h,
+    };
+    if parts.next().is_some() || w == 0 || h == 0 || w > MAX_IMGSZ_DIM || h > MAX_IMGSZ_DIM {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Parse a Python/JSON boolean metadata string (`"True"`, `"false"`, `"1"`, `"0"`).
+#[cfg(any(feature = "ort", test))]
+pub(crate) fn parse_bool_string(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
 
 /// Split a comma-separated Python literal body outside single/double quotes.
 ///
@@ -184,7 +227,10 @@ fn parse_names_json_object(
     }))
 }
 
-#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[cfg(any(
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios")),
+    test
+))]
 fn parse_python_list_string(names_str: &str) -> Option<Vec<String>> {
     let inner = names_str
         .trim()
@@ -208,7 +254,10 @@ fn parse_python_list_string(names_str: &str) -> Option<Vec<String>> {
     Some(labels)
 }
 
-#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[cfg(any(
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios")),
+    test
+))]
 fn parse_names_json_value(value: &serde_json::Value) -> Option<Vec<String>> {
     match value {
         serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
@@ -246,7 +295,10 @@ fn parse_names_json_value(value: &serde_json::Value) -> Option<Vec<String>> {
 /// CoreML's `coremlcompiler` emits a top-level JSON array of model metadata objects
 /// (`[{"userDefinedMetadata": {"names": "{0: 'ball', 1: 'person'}"}, ...}]`).
 /// Also accepts a top-level JSON object and both dict and list forms for `names`.
-#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[cfg(any(
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios")),
+    test
+))]
 fn parse_coreml_metadata_json(text: &str) -> Option<Vec<String>> {
     let root: serde_json::Value = serde_json::from_str(text).ok()?;
     let extract = |obj: &serde_json::Value| {
@@ -267,7 +319,10 @@ fn parse_coreml_metadata_json(text: &str) -> Option<Vec<String>> {
 /// Looks for `userDefinedMetadata.names` (Ultralytics dict or list format).
 /// Returns `None` if `metadata.json` is missing, exceeds [`MAX_METADATA_BYTES`],
 /// is unreadable, or carries no valid `names`.
-#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[cfg(any(
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios")),
+    test
+))]
 pub(crate) fn coreml_metadata_names(bundle_path: &Path) -> Option<Vec<String>> {
     use std::io::Read;
 
@@ -440,5 +495,21 @@ mod tests {
         let oversized = vec![b' '; (MAX_METADATA_BYTES + 1) as usize];
         std::fs::write(dir.path().join("metadata.json"), oversized).unwrap();
         assert!(coreml_metadata_names(dir.path()).is_none());
+    }
+
+    #[test]
+    fn imgsz_and_bool_metadata_parsers_handle_rectangular_square_and_invalid_inputs() {
+        assert_eq!(parse_imgsz_string("[256, 768]"), Some((768, 256)));
+        assert_eq!(parse_imgsz_string("(640, 640)"), Some((640, 640)));
+        assert_eq!(parse_imgsz_string("640"), Some((640, 640)));
+        assert_eq!(parse_imgsz_string("[320]"), Some((320, 320)));
+        for bad in ["", "0", "[0, 640]", "[256, 99999]", "[256, 768, 3]", "abc"] {
+            assert_eq!(parse_imgsz_string(bad), None, "expected None for {bad}");
+        }
+        assert_eq!(parse_bool_string("True"), Some(true));
+        assert_eq!(parse_bool_string("false"), Some(false));
+        assert_eq!(parse_bool_string("1"), Some(true));
+        assert_eq!(parse_bool_string("0"), Some(false));
+        assert_eq!(parse_bool_string("maybe"), None);
     }
 }

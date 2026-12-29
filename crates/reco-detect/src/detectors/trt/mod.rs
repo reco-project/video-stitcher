@@ -17,6 +17,10 @@ use std::{ffi::c_void, path::Path};
 use reco_core::detect::detector::{
     CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame, YuvPlanes,
 };
+use reco_core::detect::inference::{
+    DType, InferenceSession, OwnedTensorData, SessionInfo, SessionOutputs, TensorData, TensorSpec,
+    TensorView,
+};
 use reco_core::geometry::CameraIndex;
 use reco_interop::cuda::{
     CUdeviceptr, CudaContextGuard, CudaStream, cuda_memcpy_htod_2d_async, is_cuda_available,
@@ -480,5 +484,214 @@ impl Detector for TrtGpuDetector {
 
     fn class_names(&self) -> Option<&[String]> {
         Some(&self.labels)
+    }
+}
+
+struct SessionBinding {
+    name: String,
+    is_input: bool,
+    shape: Vec<usize>,
+    dtype: DType,
+    device: CudaBuffer,
+}
+
+struct TrtOutputSlot {
+    binding_idx: usize,
+    name: String,
+    shape: Vec<usize>,
+    data: OwnedTensorData,
+}
+
+/// Portable multi-tensor native TensorRT session implementing [`InferenceSession`].
+///
+/// Supports static-shape TensorRT `.engine` files with arbitrary numbers of
+/// `F32`, `F16`, `U8`, `I32`, and `I64` input/output bindings on a dedicated
+/// nonblocking [`CudaStream`].
+pub struct TrtSession {
+    // Field order: drain queued CUDA stream work before dropping context/buffers.
+    stream: CudaStream,
+    context: TrtContext,
+    bindings: Vec<SessionBinding>,
+    binding_ptrs: Vec<*mut c_void>,
+    output_storage: Vec<TrtOutputSlot>,
+    info: SessionInfo,
+}
+
+// SAFETY: Exclusive ownership of stream, context, and device buffers; all CUDA work
+// runs synchronously within `&mut self` with the primary context pushed.
+unsafe impl Send for TrtSession {}
+
+impl TrtSession {
+    /// Load any static-shape TensorRT `.engine` file into a portable [`InferenceSession`].
+    pub fn load(engine_path: impl AsRef<Path>) -> Result<Self> {
+        if !is_cuda_available() {
+            return Err("CUDA driver unavailable for native TensorRT".into());
+        }
+        let _ctx = CudaContextGuard::push_primary()?;
+        let engine = TrtEngine::from_file(engine_path.as_ref())?;
+        let raw_bindings = engine.bindings()?;
+
+        let mut bindings = Vec::with_capacity(raw_bindings.len());
+        let mut binding_ptrs = Vec::with_capacity(raw_bindings.len());
+        let mut output_storage = Vec::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+
+        for (idx, b) in raw_bindings.iter().enumerate() {
+            let (shape, dtype, bytes) = b.static_shape_and_bytes()?;
+            let spec: TensorSpec = b.to_tensor_spec()?;
+            let device = CudaBuffer::new(bytes)?;
+            binding_ptrs.push(device.ptr() as *mut c_void);
+            if b.is_input {
+                inputs.push(spec);
+            } else {
+                outputs.push(spec);
+                let elems: usize = shape.iter().product();
+                let data = match dtype {
+                    DType::F32 => OwnedTensorData::F32(vec![0.0; elems]),
+                    DType::F16 => OwnedTensorData::F16Bits(vec![0; elems]),
+                    DType::U8 => OwnedTensorData::U8(vec![0; elems]),
+                    DType::I8 => OwnedTensorData::I8(vec![0; elems]),
+                    DType::I32 => OwnedTensorData::I32(vec![0; elems]),
+                    DType::I64 => OwnedTensorData::I64(vec![0; elems]),
+                };
+                output_storage.push(TrtOutputSlot {
+                    binding_idx: idx,
+                    name: b.name.clone(),
+                    shape: shape.clone(),
+                    data,
+                });
+            }
+            bindings.push(SessionBinding {
+                name: b.name.clone(),
+                is_input: b.is_input,
+                shape,
+                dtype,
+                device,
+            });
+        }
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("TensorRT engine must declare at least one input and one output".into());
+        }
+
+        let stream = CudaStream::new_non_blocking()?;
+        let context = engine.into_context()?;
+        let info = SessionInfo {
+            runtime: "tensorrt-native",
+            device: "TensorRT (native)".into(),
+            inputs,
+            outputs,
+        };
+        Ok(Self {
+            stream,
+            context,
+            bindings,
+            binding_ptrs,
+            output_storage,
+            info,
+        })
+    }
+}
+
+fn tensor_view_bytes(view: TensorView<'_>) -> &[u8] {
+    match view.data() {
+        TensorData::F32(s) => bytemuck::cast_slice(s),
+        TensorData::F16Bits(s) => bytemuck::cast_slice(s),
+        TensorData::U8(s) => s,
+        TensorData::I8(s) => bytemuck::cast_slice(s),
+        TensorData::I32(s) => bytemuck::cast_slice(s),
+        TensorData::I64(s) => bytemuck::cast_slice(s),
+    }
+}
+
+fn owned_data_bytes_mut(data: &mut OwnedTensorData) -> &mut [u8] {
+    match data {
+        OwnedTensorData::F32(v) => bytemuck::cast_slice_mut(v),
+        OwnedTensorData::F16Bits(v) => bytemuck::cast_slice_mut(v),
+        OwnedTensorData::U8(v) => v,
+        OwnedTensorData::I8(v) => bytemuck::cast_slice_mut(v),
+        OwnedTensorData::I32(v) => bytemuck::cast_slice_mut(v),
+        OwnedTensorData::I64(v) => bytemuck::cast_slice_mut(v),
+    }
+}
+
+impl InferenceSession for TrtSession {
+    fn info(&self) -> &SessionInfo {
+        &self.info
+    }
+
+    fn run<'a>(
+        &'a mut self,
+        inputs: &[(&str, TensorView<'_>)],
+    ) -> std::result::Result<SessionOutputs<'a>, DetectorError> {
+        reco_core::profile_scope!("trt_session_run");
+        let expected_inputs = self.info.inputs.len();
+        if inputs.len() != expected_inputs {
+            return Err(DetectorError::InferenceFailed(format!(
+                "TensorRT expected {expected_inputs} inputs, got {}",
+                inputs.len()
+            )));
+        }
+        for i in 0..inputs.len() {
+            if inputs[i + 1..].iter().any(|(n, _)| *n == inputs[i].0) {
+                return Err(DetectorError::InferenceFailed(format!(
+                    "duplicate TensorRT input '{}'",
+                    inputs[i].0
+                )));
+            }
+        }
+
+        let _ctx = CudaContextGuard::push_primary()
+            .map_err(|e| DetectorError::InferenceFailed(format!("CUDA context: {e}")))?;
+
+        for &(name, view) in inputs {
+            let binding = self
+                .bindings
+                .iter()
+                .find(|b| b.is_input && b.name == name)
+                .ok_or_else(|| {
+                    DetectorError::InferenceFailed(format!("unknown TensorRT input '{name}'"))
+                })?;
+            if view.dtype() != binding.dtype || view.shape() != binding.shape.as_slice() {
+                return Err(DetectorError::InferenceFailed(format!(
+                    "TensorRT input '{name}' expected {:?} {:?}, got {:?} {:?}",
+                    binding.dtype,
+                    binding.shape,
+                    view.dtype(),
+                    view.shape()
+                )));
+            }
+            binding
+                .device
+                .copy_from_host_bytes(tensor_view_bytes(view), &self.stream)
+                .map_err(|e| {
+                    DetectorError::InferenceFailed(format!("TensorRT H2D '{name}': {e}"))
+                })?;
+        }
+
+        // SAFETY: `self.binding_ptrs` matches the engine's validated binding count & sizes,
+        // and all transfers complete synchronously before returning.
+        if let Err(err) = unsafe { self.context.enqueue(&mut self.binding_ptrs, &self.stream) } {
+            let _ = self.stream.synchronize();
+            return Err(DetectorError::InferenceFailed(format!(
+                "TensorRT enqueue: {err}"
+            )));
+        }
+
+        for slot in &mut self.output_storage {
+            self.bindings[slot.binding_idx]
+                .device
+                .copy_to_host_bytes(owned_data_bytes_mut(&mut slot.data), &self.stream)
+                .map_err(|e| {
+                    DetectorError::InferenceFailed(format!("TensorRT D2H '{}': {e}", slot.name))
+                })?;
+        }
+
+        let mut views = Vec::with_capacity(self.output_storage.len());
+        for slot in &self.output_storage {
+            let view = TensorView::new(&slot.shape, slot.data.as_data())?;
+            views.push((slot.name.as_str(), view));
+        }
+        SessionOutputs::new(views)
     }
 }

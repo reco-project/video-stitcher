@@ -47,3 +47,17 @@ path = "fuzz_targets/input_path.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "detect_decoders"
+path = "fuzz_targets/detect_decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tensor_layouts"
+path = "fuzz_targets/tensor_layouts.rs"
+test = false
+doc = false
+bench = false

@@ -20,6 +20,8 @@ new adversarial inputs running against the same parsers.
 | `calibration_json` | `serde_json::from_slice::<reco_core::calibration::Calibration>` + `.validate()` | B-10 sync_offset bounds, B-29 finite-float guards, serde depth bombs |
 | `onnx_names` | `reco_detect::__fuzz_parse_names_dict_string` | N-C1 OOM cap, parse-state invariants |
 | `input_path` | `reco_io::source::validate_input_path` | Path handling before FFmpeg gets to see it |
+| `detect_decoders` | `YoloEndToEndDecoder`, `YoloRawNmsDecoder`, `RfDetrDecoder`, `ImageTransform` | Arbitrary model outputs, NMS caps, and inverse coordinate bounds |
+| `tensor_layouts` | `CoreMlTensorLayout`, `TensorView`, `OwnedTensor`, `CpuPreprocessor` | Stride injectivity/overflow, tensor validation, and strided YUV preprocessing |
 
 ## Running locally
 

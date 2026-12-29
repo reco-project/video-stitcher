@@ -1,38 +1,42 @@
 # reco-detect
 
-Detection backends behind `reco_core::detect::detector::Detector`.
+Portable inference sessions (`InferenceSession`) and object-detection / framing backends behind `reco_core::detect`.
 
 ## What it owns
 
-- **CpuYoloDetector** — ORT CPU execution provider (and DirectML EP on Windows when neither `cuda` nor `tensorrt` is compiled in), ONNX models with built-in NMS; pairs with `WgpuPreprocessingDetector` in `reco-autocam` for GPU-resident NV12/P010 frames.
-- **OrtGpuDetector** — ORT with CUDA / TensorRT EP, CUDA-resident NV12/P010 input via the NVDEC zero-copy path. Fused CUDA PTX preprocessing (NV12/P010 color conversion, letterboxing, and CHW normalization) runs on the GPU.
-- **MetalYoloDetector** — Native CoreML (`.mlmodelc`, calling Apple CoreML directly) or ORT (`.onnx`, using CoreML EP when built with `coreml`), `CVPixelBuffer` zero-copy import, Metal compute preprocess.
-- **NcnnYoloDetector** — NCNN CPU backend for host-memory YUV420P/NV12 frames. One model handles different camera dimensions with aspect-preserving letterboxing. The model contract is documented on `NcnnYoloDetector::new`; [runtime tests](src/detectors/ncnn/tests.rs) cover placement, coordinate recovery and error paths.
-- **TrtGpuDetector** — Native TensorRT `.engine` runtime. Accepts supported CUDA-resident or Jetson NVMM frames (or CPU frames uploaded to the GPU), using the shared fused CUDA PTX preprocessing kernels.
+- **Portable `InferenceSession` runtimes:**
+  - `OrtSession` (`ort` feature): multi-tensor ONNX Runtime (`F32`, `F16`, `U8`, `I32`, `I64`), Windows DXGI adapter-matched DirectML, CUDA/TensorRT EPs, and dynamic ORT plugin EPs.
+  - `CoreMlSession` (`coreml` feature, macOS/iOS): standalone native Apple CoreML with dynamic `MLModelDescription` inspection, cached `.mlpackage` compilation, and selectable `MLComputeUnits`.
+  - `TrtSession` (`tensorrt-native` feature): direct multi-tensor TensorRT `.engine` execution on nonblocking CUDA streams without ORT.
+  - `NcnnSession` (`ncnn` feature): lightweight NCNN CPU runtime without ORT or `wgpu`.
+- **Composable detection & preprocessing:**
+  - `SessionDetector` + `DetectorHead` (`YoloEndToEnd`, `YoloRawNms`, `RfDetr`) backed by any `InferenceSession`, `CpuPreprocessor`, or `WgpuPreprocessor` (respecting `YuvColor`, BT.601/BT.709/BT.2020, full/limited range, and P010).
+  - Zero-copy GPU fast paths: `OrtGpuDetector` (CUDA NV12/P010), `TrtGpuDetector` (CUDA/NVMM), `MetalYoloDetector` (macOS `CVPixelBuffer` -> Metal -> CoreML/ORT), `CpuYoloDetector`, and `NcnnYoloDetector`.
 
 ## Features
 
 | Feature | Backend | Notes |
 |---|---|---|
-| `ort` (default) | ORT CPU EP; also compiles DirectML EP on Windows (active unless `cuda` or `tensorrt` is enabled) and native CoreML `.mlmodelc` on macOS | default for most desktop builds (`src/catalog.rs`) |
+| `gpu` (default) | `wgpu` compute preprocessing + GPU interop | omit via `--no-default-features` for pure CPU / wgpu-free builds |
+| `ort` (default) | ONNX Runtime CPU + DirectML on Windows (when `cuda`/`tensorrt` off) + plugin EPs | works without `gpu` (`--no-default-features --features ort`) |
+| `coreml` (default) | Standalone native Apple CoreML (`.mlmodelc`, `.mlpackage`) | macOS/iOS only; decoupled from `ort` |
 | `cuda` | CUDA EP via ORT | requires CUDA 12 + ORT; excludes DirectML EP |
 | `tensorrt` | TensorRT EP via ORT | requires TensorRT 10; excludes DirectML EP |
-| `tensorrt-native` | Native TRT (no ORT) | Jetson, avoids ORT glibc pin |
-| `coreml` | CoreML EP via ORT (`.onnx`) | macOS only (separate from native CoreML `.mlmodelc`) |
-| `directml` | DirectML EP via ORT | Windows only (already enabled by `ort` on Windows; inactive with `cuda`/`tensorrt`) |
-| `ncnn` | NCNN runtime | mobile / embedded |
-| `load-dynamic` | ORT dylib at runtime | avoids linking `libonnxruntime` statically |
+| `tensorrt-native` | Native TensorRT (no ORT) | Jetson / desktop NVIDIA, avoids ORT glibc pin |
+| `directml` | DirectML EP via ORT | Windows only (inactive with `cuda`/`tensorrt`) |
+| `ncnn` | NCNN CPU runtime | ARM / Raspberry Pi 5 / mobile / embedded |
+| `load-dynamic` | Dynamic ORT dylib loading | avoids linking `libonnxruntime` statically |
 | `profiling` | Tracing spans | forwards `reco-core/profiling` |
 
 ## Build
 
 ```bash
 cargo build -p reco-detect
-cargo build -p reco-detect --features tensorrt-native   # Jetson
-cargo build -p reco-detect --features ort,cuda,tensorrt # desktop NVIDIA
+cargo build -p reco-detect --no-default-features --features ort         # wgpu-free ORT
+cargo build -p reco-detect --no-default-features --features coreml      # standalone CoreML on macOS
+cargo build -p reco-detect --no-default-features --features tensorrt-native # Jetson
+cargo build -p reco-detect --features ort,cuda,tensorrt                 # desktop NVIDIA
 NCNN_DIR=/path/to/ncnn cargo build -p reco-detect --no-default-features --features ncnn
 ```
 
-reco-detect is a backend library; detector selection lives in `reco_autocam::setup_autocam`.
-
-`NCNN_DIR` is the install prefix containing `lib/libncnn.a`. The Linux NCNN build links the C++ and GNU OpenMP runtimes; build NCNN with its C API, pixel operations and file/string support enabled. The `gpu-backends` job in [`.github/workflows/rust-extended.yml`](../../.github/workflows/rust-extended.yml) builds a pinned CPU runtime and runs generated-model regressions under Valgrind without downloading detector weights. NCNN does not accept GPU-resident frames; autocam setup rejects that combination instead of silently omitting inference.
+`NCNN_DIR` is the install prefix containing `lib/libncnn.a`. Linux links `stdc++` and `gomp`; macOS links `c++`. The `gpu-backends` job in [`.github/workflows/rust-extended.yml`](../../.github/workflows/rust-extended.yml) builds a pinned NCNN runtime and runs generated-model regressions under Valgrind without downloading weights.

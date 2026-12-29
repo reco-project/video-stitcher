@@ -57,20 +57,23 @@ fn main() {
     // Build ncnn from source with: cmake .. -DNCNN_ARM82=OFF && make
     // Set NCNN_DIR to the install prefix (contains lib/ and include/).
     if std::env::var("CARGO_FEATURE_NCNN").is_ok() {
+        let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
         if let Ok(ncnn_dir) = std::env::var("NCNN_DIR") {
             println!("cargo:rustc-link-search={ncnn_dir}/lib");
-            println!("cargo:rustc-link-lib=static=ncnn");
-            // ncnn depends on C++ standard library
-            println!("cargo:rustc-link-lib=stdc++");
-            // ncnn uses OpenMP for threading on ARM
-            println!("cargo:rustc-link-lib=gomp");
         } else {
-            // Try standard system paths
-            println!("cargo:rustc-link-lib=static=ncnn");
-            println!("cargo:rustc-link-lib=stdc++");
-            println!("cargo:rustc-link-lib=gomp");
             println!("cargo:rustc-link-search=/usr/local/lib");
             println!("cargo:rustc-link-search=/usr/lib");
+        }
+        println!("cargo:rustc-link-lib=static=ncnn");
+        match target_os.as_str() {
+            "linux" => {
+                println!("cargo:rustc-link-lib=stdc++");
+                println!("cargo:rustc-link-lib=gomp");
+            }
+            "macos" | "ios" => {
+                println!("cargo:rustc-link-lib=c++");
+            }
+            _ => {}
         }
     }
 
