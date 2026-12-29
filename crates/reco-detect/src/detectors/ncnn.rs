@@ -1,17 +1,22 @@
-//! NCNN CPU inference for Ultralytics YOLO exports.
+//! Isolated NCNN CPU runtime implementing [`InferenceSession`] and [`NcnnYoloDetector`].
 //!
-//! Preprocessing preserves each source frame's aspect ratio using the shared integer letterbox layout. NCNN performs RGB resizing and normalization.
+//! Kept behind `--features ncnn` with zero `ort` or `wgpu` dependencies.
+//! [`NcnnYoloDetector`] composes [`CpuPreprocessor`], [`NcnnSession`], and
+//! [`YoloRawNmsDecoder`] so color conversion, letterboxing, and class-aware NMS
+//! stay shared with every other backend.
 
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 
-use reco_core::detect::detector::{
-    Detection, Detector, DetectorError, DetectorFrame, YuvPlanes, YuvView,
+use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+use reco_core::detect::inference::{
+    DType, InferenceSession, OwnedTensor, OwnedTensorData, SessionInfo, SessionOutputs, TensorSpec,
+    TensorView,
 };
 use reco_core::geometry::CameraIndex;
-use reco_core::render::color::YuvToRgb;
 
-use crate::letterbox::Letterbox;
+use crate::decode::YoloRawNmsConfig;
+use crate::detectors::generic::{DetectorHead, SessionDetector};
 
 unsafe extern "C" {
     fn ncnn_net_create() -> *mut c_void;
@@ -27,40 +32,18 @@ unsafe extern "C" {
     fn ncnn_extractor_input(ex: *mut c_void, name: *const c_char, mat: *const c_void) -> i32;
     fn ncnn_extractor_extract(ex: *mut c_void, name: *const c_char, mat: *mut *mut c_void) -> i32;
 
-    fn ncnn_mat_create() -> *mut c_void;
+    fn ncnn_mat_create_1d(w: i32, allocator: *mut c_void) -> *mut c_void;
+    fn ncnn_mat_create_2d(w: i32, h: i32, allocator: *mut c_void) -> *mut c_void;
+    fn ncnn_mat_create_3d(w: i32, h: i32, c: i32, allocator: *mut c_void) -> *mut c_void;
     fn ncnn_mat_destroy(mat: *mut c_void);
     fn ncnn_mat_get_dims(mat: *const c_void) -> i32;
     fn ncnn_mat_get_w(mat: *const c_void) -> i32;
     fn ncnn_mat_get_h(mat: *const c_void) -> i32;
+    fn ncnn_mat_get_c(mat: *const c_void) -> i32;
     fn ncnn_mat_get_elemsize(mat: *const c_void) -> usize;
     fn ncnn_mat_get_elempack(mat: *const c_void) -> i32;
     fn ncnn_mat_get_data(mat: *const c_void) -> *const f32;
-    fn ncnn_mat_from_pixels_resize(
-        pixels: *const u8,
-        pixel_type: i32,
-        w: i32,
-        h: i32,
-        stride: i32,
-        target_width: i32,
-        target_height: i32,
-        allocator: *mut c_void,
-    ) -> *mut c_void;
-    fn ncnn_copy_make_border(
-        src: *const c_void,
-        dst: *mut c_void,
-        top: i32,
-        bottom: i32,
-        left: i32,
-        right: i32,
-        border_type: i32,
-        value: f32,
-        opt: *const c_void,
-    );
-    fn ncnn_mat_substract_mean_normalize(
-        mat: *mut c_void,
-        mean_vals: *const f32,
-        norm_vals: *const f32,
-    );
+    fn ncnn_mat_get_channel_data(mat: *const c_void, c: i32) -> *mut c_void;
 }
 
 // Handles own the C API objects, including an extracted Mat on an error return.
@@ -87,7 +70,9 @@ struct Extractor(*mut c_void);
 
 impl Drop for Extractor {
     fn drop(&mut self) {
-        unsafe { ncnn_extractor_destroy(self.0) };
+        if !self.0.is_null() {
+            unsafe { ncnn_extractor_destroy(self.0) };
+        }
     }
 }
 
@@ -95,23 +80,343 @@ fn failed(message: impl Into<String>) -> DetectorError {
     DetectorError::InferenceFailed(message.into())
 }
 
-/// CPU YOLO detector using one NCNN model for all source cameras.
-pub struct NcnnYoloDetector {
-    net: *mut c_void,
-    input_size: u32,
-    confidence_threshold: f32,
-    labels: Vec<String>,
-    rgb: Vec<u8>,
+fn dim_to_i32(dim: usize, label: &str) -> Result<i32, DetectorError> {
+    if dim == 0 {
+        return Err(failed(format!("NCNN {label} dimension must be positive")));
+    }
+    i32::try_from(dim).map_err(|_| {
+        failed(format!(
+            "NCNN {label} dimension {dim} exceeds C integer indexing"
+        ))
+    })
 }
 
-// SAFETY: The owned net and scratch buffer are accessed exclusively through &mut self.
-unsafe impl Send for NcnnYoloDetector {}
+fn tensor_view_to_ncnn_mat(view: TensorView<'_>) -> Result<Mat, DetectorError> {
+    let data = view.data().as_f32().ok_or_else(|| {
+        failed(format!(
+            "NCNN session only accepts F32 inputs, got {:?}",
+            view.dtype()
+        ))
+    })?;
+    match view.shape() {
+        &[w] => {
+            let wi = dim_to_i32(w, "width")?;
+            let mat = Mat(unsafe { ncnn_mat_create_1d(wi, std::ptr::null_mut()) });
+            mat.require_data()?;
+            let dst = unsafe { ncnn_mat_get_data(mat.0) }.cast_mut();
+            // SAFETY: `ncnn_mat_create_1d(wi)` allocates `w` contiguous `f32` elements.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, w) };
+            Ok(mat)
+        }
+        &[h, w] => {
+            let wi = dim_to_i32(w, "width")?;
+            let hi = dim_to_i32(h, "height")?;
+            let mat = Mat(unsafe { ncnn_mat_create_2d(wi, hi, std::ptr::null_mut()) });
+            mat.require_data()?;
+            let dst = unsafe { ncnn_mat_get_data(mat.0) }.cast_mut();
+            // SAFETY: `ncnn_mat_create_2d(wi, hi)` allocates `w * h` contiguous `f32` elements.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, w * h) };
+            Ok(mat)
+        }
+        &[c, h, w] | &[1, c, h, w] => {
+            let wi = dim_to_i32(w, "width")?;
+            let hi = dim_to_i32(h, "height")?;
+            let ci = dim_to_i32(c, "channels")?;
+            let plane = w
+                .checked_mul(h)
+                .ok_or_else(|| failed("NCNN input plane size overflow"))?;
+            let mat = Mat(unsafe { ncnn_mat_create_3d(wi, hi, ci, std::ptr::null_mut()) });
+            mat.require_data()?;
+            // Copy channel-by-channel via `ncnn_mat_get_channel_data` so NCNN's
+            // 16-byte `cstep` channel alignment is respected for arbitrary (w, h).
+            for ch in 0..c {
+                let dst = unsafe { ncnn_mat_get_channel_data(mat.0, ch as i32) }.cast::<f32>();
+                if dst.is_null() {
+                    return Err(failed("NCNN input channel pointer was null"));
+                }
+                // SAFETY: Each NCNN channel plane holds at least `plane` f32 elements
+                // and `data.len() == c * plane` (validated by `TensorView`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr().add(ch * plane), dst, plane);
+                }
+            }
+            Ok(mat)
+        }
+        other => Err(failed(format!(
+            "NCNN supports 1D, 2D, 3D, or batch-1 4D F32 tensors, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_ncnn_mat(output: &Mat) -> Result<OwnedTensor, DetectorError> {
+    output.require_data()?;
+    let dims = unsafe { ncnn_mat_get_dims(output.0) };
+    let elemsize = unsafe { ncnn_mat_get_elemsize(output.0) };
+    let elempack = unsafe { ncnn_mat_get_elempack(output.0) };
+    if elemsize != size_of::<f32>() || elempack != 1 {
+        return Err(failed(
+            "NCNN output must be an unpacked float32 tensor (elemsize=4, elempack=1)",
+        ));
+    }
+    match dims {
+        1 => {
+            let w = usize::try_from(unsafe { ncnn_mat_get_w(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 1D output has non-positive width"))?;
+            let data = unsafe { std::slice::from_raw_parts(ncnn_mat_get_data(output.0), w) };
+            OwnedTensor::new(vec![w], OwnedTensorData::F32(data.to_vec()))
+        }
+        2 => {
+            let w = usize::try_from(unsafe { ncnn_mat_get_w(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 2D output has non-positive width"))?;
+            let h = usize::try_from(unsafe { ncnn_mat_get_h(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 2D output has non-positive height"))?;
+            let len = w
+                .checked_mul(h)
+                .filter(|&len| len <= isize::MAX as usize / size_of::<f32>())
+                .ok_or_else(|| failed("NCNN 2D output size overflow"))?;
+            // NCNN owns a contiguous, unpacked 2D Mat for this validated layout.
+            let data = unsafe { std::slice::from_raw_parts(ncnn_mat_get_data(output.0), len) };
+            OwnedTensor::new(vec![h, w], OwnedTensorData::F32(data.to_vec()))
+        }
+        3 => {
+            let w = usize::try_from(unsafe { ncnn_mat_get_w(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 3D output has non-positive width"))?;
+            let h = usize::try_from(unsafe { ncnn_mat_get_h(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 3D output has non-positive height"))?;
+            let c = usize::try_from(unsafe { ncnn_mat_get_c(output.0) })
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| failed("NCNN 3D output has non-positive channels"))?;
+            let plane = w
+                .checked_mul(h)
+                .ok_or_else(|| failed("NCNN 3D output plane overflow"))?;
+            let total = plane
+                .checked_mul(c)
+                .filter(|&len| len <= isize::MAX as usize / size_of::<f32>())
+                .ok_or_else(|| failed("NCNN 3D output size overflow"))?;
+            let mut out = Vec::with_capacity(total);
+            for ch in 0..c {
+                let ptr = unsafe { ncnn_mat_get_channel_data(output.0, ch as i32) }.cast::<f32>();
+                if ptr.is_null() {
+                    return Err(failed("NCNN 3D output channel pointer was null"));
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr, plane) };
+                out.extend_from_slice(slice);
+            }
+            OwnedTensor::new(vec![c, h, w], OwnedTensorData::F32(out))
+        }
+        other => Err(failed(format!(
+            "NCNN output rank {other} unsupported (expected 1, 2, or 3)"
+        ))),
+    }
+}
+
+/// Portable NCNN CPU session implementing [`InferenceSession`].
+pub struct NcnnSession {
+    net: *mut c_void,
+    info: SessionInfo,
+    output_names: Vec<CString>,
+    output_storage: Vec<(String, OwnedTensor)>,
+}
+
+// SAFETY: The owned `ncnn_net_t` and output buffers are accessed exclusively via `&mut self`.
+unsafe impl Send for NcnnSession {}
+
+impl NcnnSession {
+    /// Load `model.ncnn.param` and `model.ncnn.bin` from `model_dir` with declared I/O specs.
+    pub fn load(
+        model_dir: impl AsRef<Path>,
+        inputs: Vec<TensorSpec>,
+        outputs: Vec<TensorSpec>,
+        num_threads: i32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("NCNN session requires at least one declared input and output".into());
+        }
+        if num_threads <= 0 {
+            return Err("NCNN num_threads must be positive".into());
+        }
+        let param_path = model_dir.as_ref().join("model.ncnn.param");
+        let bin_path = model_dir.as_ref().join("model.ncnn.bin");
+        for path in [&param_path, &bin_path] {
+            if !path.is_file() {
+                return Err(format!("NCNN model file not found: {}", path.display()).into());
+            }
+        }
+        let param_cstr = CString::new(param_path.to_str().ok_or("invalid NCNN model path")?)?;
+        let bin_cstr = CString::new(bin_path.to_str().ok_or("invalid NCNN model path")?)?;
+        let output_names: Vec<CString> = outputs
+            .iter()
+            .map(|o| CString::new(o.name.as_str()))
+            .collect::<Result<_, _>>()?;
+
+        let net = unsafe { ncnn_net_create() };
+        if net.is_null() {
+            return Err("failed to create NCNN net".into());
+        }
+        let session = Self {
+            net,
+            info: SessionInfo {
+                runtime: "ncnn",
+                device: "NCNN (CPU)".into(),
+                inputs,
+                outputs,
+            },
+            output_names,
+            output_storage: Vec::new(),
+        };
+        unsafe {
+            let opt = ncnn_net_get_option(session.net);
+            ncnn_option_set_num_threads(opt, num_threads);
+            ncnn_option_set_use_vulkan_compute(opt, 0);
+            let ret = ncnn_net_load_param(session.net, param_cstr.as_ptr());
+            if ret != 0 {
+                return Err(format!("Failed to load NCNN param: error {ret}").into());
+            }
+            let ret = ncnn_net_load_model(session.net, bin_cstr.as_ptr());
+            if ret != 0 {
+                return Err(format!("Failed to load NCNN model: error {ret}").into());
+            }
+        }
+        Ok(session)
+    }
+}
+
+fn validate_ncnn_inputs(
+    expected: &[TensorSpec],
+    provided: &[(&str, TensorView<'_>)],
+) -> Result<(), DetectorError> {
+    for i in 0..provided.len() {
+        if provided[i + 1..].iter().any(|(n, _)| *n == provided[i].0) {
+            return Err(failed(format!(
+                "duplicate NCNN input name '{}'",
+                provided[i].0
+            )));
+        }
+    }
+    if provided.len() != expected.len() {
+        return Err(failed(format!(
+            "NCNN expected {} input(s), got {}",
+            expected.len(),
+            provided.len()
+        )));
+    }
+    for spec in expected {
+        let Some((_, view)) = provided.iter().find(|(n, _)| *n == spec.name) else {
+            return Err(failed(format!(
+                "missing required NCNN input '{}'",
+                spec.name
+            )));
+        };
+        if view.dtype() != spec.dtype {
+            return Err(failed(format!(
+                "NCNN input '{}' expects dtype {:?}, got {:?}",
+                spec.name,
+                spec.dtype,
+                view.dtype()
+            )));
+        }
+        if view.shape().len() != spec.shape.len() {
+            return Err(failed(format!(
+                "NCNN input '{}' expects rank {}, got {:?}",
+                spec.name,
+                spec.shape.len(),
+                view.shape()
+            )));
+        }
+        for (axis, (&want, &got)) in spec.shape.iter().zip(view.shape().iter()).enumerate() {
+            if want == -1 {
+                continue;
+            }
+            if want <= 0 || got as i64 != want {
+                return Err(failed(format!(
+                    "NCNN input '{}' axis {axis} expects {want}, got {got}",
+                    spec.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl InferenceSession for NcnnSession {
+    fn info(&self) -> &SessionInfo {
+        &self.info
+    }
+
+    fn run<'a>(
+        &'a mut self,
+        inputs: &[(&str, TensorView<'_>)],
+    ) -> Result<SessionOutputs<'a>, DetectorError> {
+        reco_core::profile_scope!("ncnn_session_run");
+        validate_ncnn_inputs(&self.info.inputs, inputs)?;
+        let ex = Extractor(unsafe { ncnn_extractor_create(self.net) });
+        if ex.0.is_null() {
+            return Err(failed("failed to create NCNN extractor"));
+        }
+        for &(name, view) in inputs {
+            let cname = CString::new(name)
+                .map_err(|_| failed(format!("invalid NCNN input name '{name}'")))?;
+            let mat = tensor_view_to_ncnn_mat(view)?;
+            let ret = unsafe { ncnn_extractor_input(ex.0, cname.as_ptr(), mat.0) };
+            if ret != 0 {
+                return Err(failed(format!(
+                    "NCNN input '{name}' failed with code {ret}"
+                )));
+            }
+        }
+
+        self.output_storage.clear();
+        for (spec, cname) in self.info.outputs.iter().zip(self.output_names.iter()) {
+            let mut output = Mat(std::ptr::null_mut());
+            let ret = unsafe { ncnn_extractor_extract(ex.0, cname.as_ptr(), &mut output.0) };
+            if ret != 0 {
+                return Err(failed(format!(
+                    "NCNN extract '{}' failed with code {ret}",
+                    spec.name
+                )));
+            }
+            let owned = extract_ncnn_mat(&output)?;
+            self.output_storage.push((spec.name.clone(), owned));
+        }
+
+        let views = self
+            .output_storage
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor.as_view()))
+            .collect();
+        SessionOutputs::new(views)
+    }
+}
+
+impl Drop for NcnnSession {
+    fn drop(&mut self) {
+        if !self.net.is_null() {
+            unsafe { ncnn_net_destroy(self.net) };
+        }
+    }
+}
+
+/// CPU YOLO detector backed by [`NcnnSession`] and [`SessionDetector`].
+pub struct NcnnYoloDetector {
+    inner: SessionDetector,
+}
 
 impl NcnnYoloDetector {
     /// Load `model.ncnn.param` and `model.ncnn.bin` from an Ultralytics export.
     ///
-    /// The model must accept a square RGB input named `in0` and return unpacked float32 `out0` with shape `[4 + classes, proposals]`: pixel-space center X/Y, width/height, then class probabilities. Each YUV frame is letterboxed to `input_size`; source dimensions may differ between calls.
-    /// Frames must have nonzero, even dimensions and tightly packed planes.
+    /// Expects RGB input blob `in0` of shape `[1, 3, input_size, input_size]` and
+    /// float32 output blob `out0` with shape `[4 + classes, proposals]`.
     pub fn new(
         model_dir: impl AsRef<Path>,
         input_size: u32,
@@ -129,221 +434,34 @@ impl NcnnYoloDetector {
         if !confidence_threshold.is_finite() || !(0.0..=1.0).contains(&confidence_threshold) {
             return Err("NCNN confidence threshold must be finite and in [0, 1]".into());
         }
-        let param_path = model_dir.as_ref().join("model.ncnn.param");
-        let bin_path = model_dir.as_ref().join("model.ncnn.bin");
-        for path in [&param_path, &bin_path] {
-            if !path.is_file() {
-                return Err(format!("NCNN model file not found: {}", path.display()).into());
-            }
-        }
-        let param_cstr = CString::new(param_path.to_str().ok_or("invalid NCNN model path")?)?;
-        let bin_cstr = CString::new(bin_path.to_str().ok_or("invalid NCNN model path")?)?;
-        let detector = Self {
-            net: unsafe { ncnn_net_create() },
-            input_size,
-            confidence_threshold,
-            labels,
-            rgb: Vec::new(),
-        };
-        unsafe {
-            let opt = ncnn_net_get_option(detector.net);
-            ncnn_option_set_num_threads(opt, 4);
-            ncnn_option_set_use_vulkan_compute(opt, 0);
-            let ret = ncnn_net_load_param(detector.net, param_cstr.as_ptr());
-            if ret != 0 {
-                return Err(format!("Failed to load NCNN param: error {ret}").into());
-            }
-            let ret = ncnn_net_load_model(detector.net, bin_cstr.as_ptr());
-            if ret != 0 {
-                return Err(format!("Failed to load NCNN model: error {ret}").into());
-            }
-        }
-        Ok(detector)
+        let session = NcnnSession::load(
+            model_dir,
+            vec![TensorSpec {
+                name: "in0".into(),
+                dtype: DType::F32,
+                shape: vec![1, 3, i64::from(input_size), i64::from(input_size)],
+            }],
+            vec![TensorSpec {
+                name: "out0".into(),
+                dtype: DType::F32,
+                shape: vec![-1, -1],
+            }],
+            4,
+        )?;
+        let head = DetectorHead::YoloRawNms(YoloRawNmsConfig::ultralytics_v8(confidence_threshold));
+        let mut inner = SessionDetector::new(Box::new(session), head, labels)?;
+        inner.warmup()?;
+        Ok(Self { inner })
     }
-
-    fn preprocess(&mut self, frame: &YuvView<'_>) -> Result<(Mat, Letterbox), DetectorError> {
-        let layout = Letterbox::new((frame.width, frame.height), self.input_size)?;
-        frame.validate()?;
-        if frame.width > i32::MAX as u32 / 3 || frame.height > i32::MAX as u32 {
-            return Err(failed(
-                "NCNN requires even YUV420 dimensions with a representable RGB stride",
-            ));
-        }
-        let (width, height) = (frame.width as usize, frame.height as usize);
-        let pixels = width
-            .checked_mul(height)
-            .ok_or_else(|| failed("NCNN frame size overflow"))?;
-        let rgb_len = pixels
-            .checked_mul(3)
-            .ok_or_else(|| failed("NCNN RGB size overflow"))?;
-        if rgb_len > i32::MAX as usize {
-            return Err(failed("NCNN RGB dimensions exceed C integer indexing"));
-        }
-        let converter = YuvToRgb::new(frame.color);
-        self.rgb
-            .try_reserve(rgb_len.saturating_sub(self.rgb.len()))
-            .map_err(|e| failed(format!("NCNN RGB allocation: {e}")))?;
-        self.rgb.resize(rgb_len, 0);
-        for y in 0..height {
-            for x in 0..width {
-                let (luma, u, v) = match frame.planes {
-                    YuvPlanes::Yuv420p(p) => {
-                        let ci = (y / 2) * (width / 2) + x / 2;
-                        (p.y[y * width + x], p.u[ci], p.v[ci])
-                    }
-                    YuvPlanes::Nv12(p) => {
-                        let ci = (y / 2) * p.uv_stride + (x / 2) * 2;
-                        (p.y[y * p.y_stride + x], p.uv[ci], p.uv[ci + 1])
-                    }
-                };
-                let [r, g, b] = converter.convert_u8(luma, u, v);
-                let rgb = &mut self.rgb[(y * width + x) * 3..][..3];
-                rgb[0] = (r * 255.0).round() as u8;
-                rgb[1] = (g * 255.0).round() as u8;
-                rgb[2] = (b * 255.0).round() as u8;
-            }
-        }
-        let resized = Mat(unsafe {
-            ncnn_mat_from_pixels_resize(
-                self.rgb.as_ptr(),
-                1, // NCNN_MAT_PIXEL_RGB
-                frame.width as i32,
-                frame.height as i32,
-                (frame.width * 3) as i32,
-                layout.width as i32,
-                layout.height as i32,
-                std::ptr::null_mut(),
-            )
-        });
-        resized.require_data()?;
-        let padded = Mat(unsafe { ncnn_mat_create() });
-        unsafe {
-            ncnn_copy_make_border(
-                resized.0,
-                padded.0,
-                layout.pad_y as i32,
-                (self.input_size - layout.height - layout.pad_y) as i32,
-                layout.pad_x as i32,
-                (self.input_size - layout.width - layout.pad_x) as i32,
-                0, // BORDER_CONSTANT
-                114.0,
-                ncnn_net_get_option(self.net),
-            );
-        }
-        padded.require_data()?;
-        unsafe {
-            ncnn_mat_substract_mean_normalize(
-                padded.0,
-                std::ptr::null(),
-                [1.0 / 255.0; 3].as_ptr(),
-            );
-        }
-        Ok((padded, layout))
-    }
-
-    fn postprocess(
-        &self,
-        output: &Mat,
-        camera: CameraIndex,
-        frame: &YuvView<'_>,
-        layout: &Letterbox,
-    ) -> Result<Vec<Detection>, DetectorError> {
-        reco_core::profile_scope!("yolo_postprocess");
-        output.require_data()?;
-        let (proposals, features) = unsafe {
-            if ncnn_mat_get_dims(output.0) != 2
-                || ncnn_mat_get_elemsize(output.0) != size_of::<f32>()
-                || ncnn_mat_get_elempack(output.0) != 1
-            {
-                return Err(failed(
-                    "NCNN output must be a two-dimensional unpacked float32 tensor",
-                ));
-            }
-            (ncnn_mat_get_w(output.0), ncnn_mat_get_h(output.0))
-        };
-        if proposals <= 0 || !(5..=4 + u16::MAX as i32 + 1).contains(&features) {
-            return Err(failed(
-                "NCNN output must have proposals and 1..=65536 classes",
-            ));
-        }
-        let (proposals, features) = (proposals as usize, features as usize);
-        let len = proposals
-            .checked_mul(features)
-            .filter(|len| *len <= isize::MAX as usize / size_of::<f32>())
-            .ok_or_else(|| failed("NCNN output size overflow"))?;
-        // NCNN owns a contiguous, unpacked 2D Mat for this validated layout.
-        let data = unsafe { std::slice::from_raw_parts(ncnn_mat_get_data(output.0), len) };
-        let mut candidates = Vec::new();
-        for i in 0..proposals {
-            let mut class_id = 0;
-            let mut confidence = 0.0_f32;
-            for class in 0..features - 4 {
-                let score = data[(4 + class) * proposals + i];
-                if score.is_finite() && score > confidence && score <= 1.0 {
-                    confidence = score;
-                    class_id = class as u16;
-                }
-            }
-            if confidence < self.confidence_threshold || confidence == 0.0 {
-                continue;
-            }
-            let center_x = (data[i] - layout.pad_x as f32) / layout.scale / frame.width as f32;
-            let center_y =
-                (data[proposals + i] - layout.pad_y as f32) / layout.scale / frame.height as f32;
-            let width = data[2 * proposals + i] / layout.scale / frame.width as f32;
-            let height = data[3 * proposals + i] / layout.scale / frame.height as f32;
-            if ![center_x, center_y, width, height]
-                .iter()
-                .all(|v| v.is_finite())
-                || !(0.0..=1.0).contains(&center_x)
-                || !(0.0..=1.0).contains(&center_y)
-                || width <= 0.0
-                || height <= 0.0
-            {
-                continue;
-            }
-            candidates.push(Detection {
-                camera,
-                class_id,
-                confidence,
-                center_x,
-                center_y,
-                width: width.min(1.0),
-                height: height.min(1.0),
-            });
-        }
-        candidates.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-        let mut keep: Vec<Detection> = Vec::new();
-        for candidate in candidates {
-            if keep.iter().all(|other| {
-                other.class_id != candidate.class_id || box_iou(other, &candidate) <= 0.45
-            }) {
-                keep.push(candidate);
-            }
-        }
-        Ok(keep)
-    }
-}
-
-fn box_iou(a: &Detection, b: &Detection) -> f32 {
-    let (ax1, ay1) = (a.center_x - a.width / 2.0, a.center_y - a.height / 2.0);
-    let (ax2, ay2) = (a.center_x + a.width / 2.0, a.center_y + a.height / 2.0);
-    let (bx1, by1) = (b.center_x - b.width / 2.0, b.center_y - b.height / 2.0);
-    let (bx2, by2) = (b.center_x + b.width / 2.0, b.center_y + b.height / 2.0);
-    let iw = (ax2.min(bx2) - ax1.max(bx1)).max(0.0);
-    let ih = (ay2.min(by2) - ay1.max(by1)).max(0.0);
-    let inter = iw * ih;
-    let union = a.width * a.height + b.width * b.height - inter;
-    if union <= 0.0 { 0.0 } else { inter / union }
 }
 
 impl Detector for NcnnYoloDetector {
     fn name(&self) -> &'static str {
-        "ncnn"
+        self.inner.name()
     }
 
     fn execution_provider(&self) -> &str {
-        "NCNN (CPU)"
+        self.inner.execution_provider()
     }
 
     fn detect(
@@ -352,31 +470,11 @@ impl Detector for NcnnYoloDetector {
         frame: &DetectorFrame<'_>,
     ) -> Result<Vec<Detection>, DetectorError> {
         reco_core::profile_scope!("ncnn_yolo_detect");
-        let DetectorFrame::Yuv(frame) = frame else {
-            return Err(DetectorError::UnsupportedFrameKind);
-        };
-        let (input, layout) = self.preprocess(frame)?;
-        let ex = Extractor(unsafe { ncnn_extractor_create(self.net) });
-        let ret = unsafe { ncnn_extractor_input(ex.0, c"in0".as_ptr(), input.0) };
-        if ret != 0 {
-            return Err(failed(format!("NCNN input code {ret}")));
-        }
-        let mut output = Mat(std::ptr::null_mut());
-        let ret = unsafe { ncnn_extractor_extract(ex.0, c"out0".as_ptr(), &mut output.0) };
-        if ret != 0 {
-            return Err(failed(format!("NCNN extract code {ret}")));
-        }
-        self.postprocess(&output, camera, frame, &layout)
+        self.inner.detect(camera, frame)
     }
 
     fn class_names(&self) -> Option<&[String]> {
-        Some(&self.labels)
-    }
-}
-
-impl Drop for NcnnYoloDetector {
-    fn drop(&mut self) {
-        unsafe { ncnn_net_destroy(self.net) };
+        self.inner.class_names()
     }
 }
 

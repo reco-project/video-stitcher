@@ -28,15 +28,15 @@
 //! emits a log line so an operator can reconstruct the camera's
 //! decisions from the log alone.
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 use reco_core::detect::panner::{PanContext, Panner};
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 use reco_core::detect::tracker::{TrackState, TrackedEntity, WorldState};
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 use reco_core::geometry::WorldPose;
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 const LOG_INTERVAL: u64 = 30;
 
 /// How the panner chooses what to frame each frame.
@@ -302,7 +302,7 @@ impl FieldPannerConfig {
     }
 
     /// Clamp every field to its valid range, returning a corrected copy.
-    #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+    #[cfg(any(feature = "detectors", test))]
     #[must_use]
     fn sanitized(mut self) -> Self {
         let before = self.clone();
@@ -372,7 +372,7 @@ impl FieldPannerConfig {
 }
 
 /// Intermediate cluster descriptor produced by the pipeline.
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 struct Cluster {
     yaw: f32,
     pitch: f32,
@@ -382,7 +382,7 @@ struct Cluster {
 
 /// Field-aware panner that follows the densest group of tracked
 /// players, with optional ball blending and dynamic FOV.
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 pub(crate) struct FieldPanner {
     config: FieldPannerConfig,
     yaw: f32,
@@ -409,7 +409,7 @@ pub(crate) struct FieldPanner {
     last_debug: Option<FieldPannerDebug>,
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 struct FieldPannerDebug {
     cluster_yaw: f32,
     cluster_pitch: f32,
@@ -423,7 +423,7 @@ struct FieldPannerDebug {
     fov_target: f32,
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 impl FieldPanner {
     pub(crate) fn with_config(fps: f32, config: FieldPannerConfig) -> Self {
         let fps = if fps.is_finite() {
@@ -692,7 +692,7 @@ impl FieldPanner {
 /// Axis-aligned bounding box of the finite points: returns
 /// `(center_yaw, center_pitch, half_yaw_extent, half_pitch_extent)`,
 /// or `None` if no point has finite coordinates.
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 fn bbox(points: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_p, mut max_p) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -717,7 +717,7 @@ fn bbox(points: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 impl FieldPanner {
     /// Dynamic FOV: player spread + distance + edge + velocity biases,
     /// then widened if needed to keep the ball in frame.
@@ -767,7 +767,7 @@ impl FieldPanner {
     }
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 impl Panner for FieldPanner {
     fn decide(&mut self, world: &WorldState, ctx: &PanContext<'_>) -> WorldPose {
         // No buffer: empty future, so the reactive (non-lookahead)

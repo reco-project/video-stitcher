@@ -15,7 +15,7 @@ mod field;
 mod file_panner;
 mod sweep;
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 pub(crate) use field::FieldPanner;
 pub use field::{ClusterMode, FieldPannerConfig, FramingMode, PRESET_NAMES};
 pub use file_panner::FilePanner;

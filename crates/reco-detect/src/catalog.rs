@@ -41,8 +41,6 @@ pub(crate) enum OrtExecutionProvider {
     TensorRt,
     /// NVIDIA CUDA execution provider.
     Cuda,
-    /// Apple CoreML execution provider.
-    CoreMl,
     /// Windows DirectML execution provider.
     DirectMl,
     /// Built-in CPU execution provider fallback.
@@ -86,7 +84,6 @@ impl DetectorBackendSpec {
         match self.ort_ep {
             Some(OrtExecutionProvider::TensorRt) => cfg!(feature = "tensorrt"),
             Some(OrtExecutionProvider::Cuda) => cfg!(feature = "cuda"),
-            Some(OrtExecutionProvider::CoreMl) => cfg!(feature = "coreml"),
             // Windows ORT builds unconditionally link DirectML, but DirectML
             // cannot coexist with TensorRT or CUDA EPs in the same ORT session.
             Some(OrtExecutionProvider::DirectMl) => cfg!(all(
@@ -97,7 +94,12 @@ impl DetectorBackendSpec {
             Some(OrtExecutionProvider::Cpu) => cfg!(feature = "ort"),
             None => match self.runtime {
                 DetectorRuntime::TensorRtNative => cfg!(feature = "tensorrt-native"),
-                DetectorRuntime::CoreMlNative => cfg!(all(feature = "ort", target_os = "macos")),
+                DetectorRuntime::CoreMlNative => {
+                    cfg!(all(
+                        feature = "coreml",
+                        any(target_os = "macos", target_os = "ios")
+                    ))
+                }
                 DetectorRuntime::Ncnn => cfg!(feature = "ncnn"),
                 DetectorRuntime::OnnxRuntime => false,
             },
@@ -141,37 +143,24 @@ pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
         summary: "ONNX Runtime CUDA execution provider with fused GPU NV12/P010 preprocessing on NVIDIA GPUs.",
     },
     DetectorBackendSpec {
-        id: "ort-coreml",
-        name: "CoreML",
-        runtime: DetectorRuntime::OnnxRuntime,
-        ort_ep: Some(OrtExecutionProvider::CoreMl),
-        priority: 3,
-        platforms: &["macos"],
-        cargo_feature: "coreml",
-        gpu_accelerated: true,
-        zero_copy_inputs: &["metal"],
-        model_formats: &[".onnx"],
-        summary: "ONNX Runtime CoreML execution provider paired with Metal compute preprocessing for `.onnx` models on macOS.",
-    },
-    DetectorBackendSpec {
         id: "ort-directml",
         name: "DirectML",
         runtime: DetectorRuntime::OnnxRuntime,
         ort_ep: Some(OrtExecutionProvider::DirectMl),
-        priority: 4,
+        priority: 3,
         platforms: &["windows"],
         cargo_feature: "ort",
         gpu_accelerated: true,
         zero_copy_inputs: &["wgpu"],
         model_formats: &[".onnx"],
-        summary: "ONNX Runtime DirectML execution provider enabled by default on Windows builds without TensorRT/CUDA EPs; pairs with wgpu GPU preprocessing.",
+        summary: "ONNX Runtime DirectML execution provider on Windows (adapter-matched or HighPerformance) paired with wgpu GPU preprocessing.",
     },
     DetectorBackendSpec {
         id: "ort-cpu",
         name: "CPU",
         runtime: DetectorRuntime::OnnxRuntime,
         ort_ep: Some(OrtExecutionProvider::Cpu),
-        priority: 5,
+        priority: 4,
         platforms: &["linux", "macos", "windows"],
         cargo_feature: "ort",
         gpu_accelerated: false,
@@ -190,7 +179,7 @@ pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
         gpu_accelerated: true,
         zero_copy_inputs: &["cuda", "nvmm"],
         model_formats: &[".engine"],
-        summary: "Direct TensorRT engine runtime without ONNX Runtime dependency; supports CUDA and Jetson NVMM zero-copy inputs.",
+        summary: "Direct TensorRT engine runtime without ONNX Runtime dependency; supports multi-tensor, CUDA, and Jetson NVMM inputs.",
     },
     DetectorBackendSpec {
         id: "coreml-native",
@@ -198,12 +187,12 @@ pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
         runtime: DetectorRuntime::CoreMlNative,
         ort_ep: None,
         priority: 1,
-        platforms: &["macos"],
-        cargo_feature: "ort",
+        platforms: &["macos", "ios"],
+        cargo_feature: "coreml",
         gpu_accelerated: true,
         zero_copy_inputs: &["metal"],
-        model_formats: &[".mlmodelc"],
-        summary: "Native Apple CoreML execution for compiled `.mlmodelc` models fed by Metal compute preprocessing on macOS.",
+        model_formats: &[".mlmodelc", ".mlpackage"],
+        summary: "Standalone native Apple CoreML execution for `.mlmodelc` and cached-compiled `.mlpackage` models with Metal preprocessing.",
     },
     DetectorBackendSpec {
         id: "ncnn",
@@ -211,7 +200,7 @@ pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
         runtime: DetectorRuntime::Ncnn,
         ort_ep: None,
         priority: 1,
-        platforms: &["linux", "macos", "windows"],
+        platforms: &["linux", "macos"],
         cargo_feature: "ncnn",
         gpu_accelerated: false,
         zero_copy_inputs: &[],

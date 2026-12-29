@@ -151,6 +151,19 @@ impl OrtGpuDetector {
             labels,
             placement,
         } = crate::ort_session::create_cuda_ort_session(model_path.as_ref(), labels)?;
+        match session.outputs()[0].dtype() {
+            ort::value::ValueType::Tensor {
+                shape,
+                ty: ort::value::TensorElementType::Float32,
+                ..
+            } if matches!(&shape[..], [1 | -1, _, 6]) => {}
+            other => {
+                return Err(format!(
+                    "OrtGpuDetector requires end-to-end float32 output [1, N, 6], got {other:?}"
+                )
+                .into());
+            }
+        }
         let execution_provider = placement.label;
 
         let inputs = source_sizes

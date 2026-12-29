@@ -188,17 +188,6 @@ pub enum DetectorFrame<'a> {
     /// CUDA device-pointer NV12 frame.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     CudaNv12(CudaNv12Frame),
-    /// Pre-processed float32 CHW tensor at model input resolution.
-    PreprocessedChw {
-        /// Float32 CHW data, `3 * input_size * input_size` elements.
-        data: &'a [f32],
-        /// Square model input size.
-        input_size: u32,
-        /// Original source frame width.
-        src_width: u32,
-        /// Original source frame height.
-        src_height: u32,
-    },
     /// CPU-resident packed RGBA frame.
     Rgba {
         /// Packed RGBA bytes, `width * height * 4` length.
@@ -265,7 +254,6 @@ impl DetectorFrame<'_> {
             Self::Nvmm(_) => "Nvmm",
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
             Self::Metal { .. } => "Metal",
-            Self::PreprocessedChw { .. } => "PreprocessedChw",
             #[cfg(feature = "gpu")]
             Self::WgpuNv12 { .. } => "WgpuNv12",
         }
@@ -285,6 +273,11 @@ pub trait Detector: Send {
 
     /// Prefer CUDA NV12 pointers over wgpu textures when the source offers both.
     fn prefers_cuda_nv12(&self) -> bool {
+        false
+    }
+
+    /// Prefer wgpu NV12 texture views over native Metal pixel buffers when available.
+    fn prefers_wgpu_nv12(&self) -> bool {
         false
     }
 

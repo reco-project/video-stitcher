@@ -44,15 +44,11 @@
 mod ncnn_tests;
 pub mod panners;
 mod roi_filter;
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 mod trackers;
 mod tracking_mode;
-#[cfg(feature = "detectors")]
-mod wgpu_detector;
 
-#[cfg(feature = "ort")]
-use reco_detect::CpuYoloDetector;
-#[cfg(all(feature = "ort", target_os = "macos"))]
+#[cfg(all(any(feature = "coreml", feature = "ort"), target_os = "macos"))]
 use reco_detect::MetalYoloDetector;
 #[cfg(all(feature = "ort", target_os = "linux"))]
 use reco_detect::OrtGpuDetector;
@@ -60,11 +56,9 @@ use reco_detect::OrtGpuDetector;
 use reco_detect::TrtGpuDetector;
 
 #[cfg(feature = "detectors")]
-pub use reco_detect::{DetectorCapabilities, probe_capabilities};
+pub use reco_detect::{DetectorCapabilities, DetectorHead, probe_capabilities};
 pub use roi_filter::{RoiAnchor, RoiFilter};
 pub use tracking_mode::TrackingMode;
-#[cfg(feature = "detectors")]
-pub use wgpu_detector::WgpuPreprocessingDetector;
 
 /// Check that a selected model exists before opening processing resources.
 ///
@@ -110,6 +104,10 @@ pub struct AutocamConfig {
     /// Detector confidence threshold override. When set, replaces
     /// the default 0.10 threshold. Ball-only models need 0.25+.
     pub confidence_threshold: Option<f32>,
+    /// Explicit detector head override for models whose output tensor contract
+    /// cannot be inferred unambiguously from metadata alone.
+    #[cfg(feature = "detectors")]
+    pub detector_head: Option<DetectorHead>,
 }
 
 impl AutocamConfig {
@@ -122,6 +120,8 @@ impl AutocamConfig {
             is_10bit: false,
             field_panner_config: None,
             confidence_threshold: None,
+            #[cfg(feature = "detectors")]
+            detector_head: None,
         }
     }
 
@@ -165,22 +165,22 @@ pub fn setup_autocam(
         return Ok(true);
     }
     validate_model_path(&config.model_path)?;
-    #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+    #[cfg(feature = "detectors")]
     {
         setup_detection(target, config, fps, source_is_gpu_resident)
     }
-    #[cfg(not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")))]
+    #[cfg(not(feature = "detectors"))]
     {
         let _ = (target, config, fps, source_is_gpu_resident);
         log::warn!(
-            "Autocam: no detector backend compiled in (enable ort, tensorrt-native, or ncnn). \
+            "Autocam: no detector backend compiled in (enable ort, coreml, tensorrt-native, or ncnn). \
              Session will run without AI camera control."
         );
         Ok(false)
     }
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 fn setup_detection(
     target: &mut reco_core::Session,
     config: &AutocamConfig,
@@ -194,7 +194,7 @@ fn setup_detection(
     Ok(true)
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 fn select_detector(
     target: &reco_core::Session,
     config: &AutocamConfig,
@@ -204,49 +204,88 @@ fn select_detector(
     if sizes.is_empty() {
         return Err("autocam requires input dimensions".into());
     }
-    let model_path = config
-        .model_path
-        .to_str()
-        .ok_or("model path is not UTF-8")?;
-    #[cfg(any(feature = "ort", feature = "tensorrt-native"))]
+    let _ = source_is_gpu_resident;
+    #[cfg(any(
+        feature = "tensorrt-native",
+        all(feature = "ort", target_os = "linux"),
+        all(any(feature = "coreml", feature = "ort"), target_os = "macos")
+    ))]
     let confidence = config.confidence_threshold.unwrap_or(0.10);
 
     #[cfg(feature = "tensorrt-native")]
-    if source_is_gpu_resident && model_path.ends_with(".engine") {
+    if source_is_gpu_resident
+        && config
+            .model_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("engine"))
+    {
         let labels = reco_detect::read_labels_file(config.model_path.with_extension("labels"));
-        match TrtGpuDetector::try_new(model_path, sizes, confidence, labels) {
+        match TrtGpuDetector::try_new(&config.model_path, sizes, confidence, labels) {
             Ok(Some(detector)) => return Ok(Some(Box::new(detector))),
             Ok(None) => log::warn!("Autocam: CUDA not available, TRT detection disabled"),
             Err(error) => log::warn!("Autocam: TRT detector init failed ({error})"),
         }
     }
 
-    // CUDA input requires a CUDA-compatible inference provider; VAAPI DMA-BUF and other wgpu inputs use the adapter below.
+    // CUDA input requires a CUDA-compatible inference provider; VAAPI DMA-BUF and other wgpu inputs use SessionDetector::with_wgpu below.
     #[cfg(all(feature = "ort", target_os = "linux"))]
     if source_is_gpu_resident
+        && config.detector_head.is_none()
         && target
             .gpu()
             .is_some_and(|gpu| gpu.supports_cuda_zero_copy())
     {
-        match OrtGpuDetector::try_new(model_path, sizes, confidence, Vec::new(), config.is_10bit) {
+        match OrtGpuDetector::try_new(
+            &config.model_path,
+            sizes,
+            confidence,
+            Vec::new(),
+            config.is_10bit,
+        ) {
             Ok(Some(detector)) => return Ok(Some(Box::new(detector))),
             Ok(None) => log::warn!(
-                "Autocam: no CUDA inference provider compiled in, trying host-input inference"
+                "Autocam: no CUDA inference provider compiled in, trying portable session detector"
             ),
             Err(error) => log::warn!(
-                "Autocam: CUDA detector init failed ({error}), trying host-input inference"
+                "Autocam: CUDA detector init failed ({error}), trying portable session detector"
             ),
         }
     }
 
-    #[cfg(all(feature = "ort", target_os = "macos"))]
-    if source_is_gpu_resident && let Some(gpu) = target.gpu() {
-        match MetalYoloDetector::try_new(model_path, gpu, sizes, confidence, Vec::new()) {
+    #[cfg(all(any(feature = "coreml", feature = "ort"), target_os = "macos"))]
+    if source_is_gpu_resident
+        && config.detector_head.is_none()
+        && let Some(gpu) = target.gpu()
+    {
+        match MetalYoloDetector::try_new(&config.model_path, gpu, sizes, confidence, Vec::new()) {
             Ok(detector) => return Ok(Some(Box::new(detector))),
             Err(error) => log::warn!(
-                "Autocam: Metal detector init failed ({error}), trying host-input inference"
+                "Autocam: Metal detector init failed ({error}), trying portable session detector"
             ),
         }
+    }
+
+    #[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
+    if config.model_path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("mlmodelc") || ext.eq_ignore_ascii_case("mlpackage")
+    }) {
+        let session = reco_detect::CoreMlSession::load(
+            &config.model_path,
+            &reco_detect::CoreMlSessionOptions::default(),
+        )?;
+        let labels = session.class_names().to_vec();
+        return build_session_detector(
+            Box::new(session),
+            SessionHints {
+                labels,
+                preferred_input_size: None,
+                end2end: None,
+            },
+            config,
+            sizes,
+            source_is_gpu_resident,
+            target,
+        );
     }
 
     #[cfg(feature = "ncnn")]
@@ -255,7 +294,7 @@ fn select_detector(
             return Err("NCNN requires host YUV frames; select host-memory decoding".into());
         }
         match reco_detect::NcnnYoloDetector::new(
-            model_path,
+            &config.model_path,
             640,
             config.confidence_threshold.unwrap_or(0.25),
             Vec::new(),
@@ -269,32 +308,87 @@ fn select_detector(
 
     #[cfg(feature = "ort")]
     {
-        if source_is_gpu_resident {
-            if let Some(gpu) = target.gpu() {
-                let detector = CpuYoloDetector::with_config(model_path, confidence, Vec::new())?;
-                let input_size = detector.input_size();
-                return Ok(Some(Box::new(WgpuPreprocessingDetector::new(
-                    Box::new(detector),
-                    gpu.clone(),
-                    input_size,
-                    sizes.to_vec(),
-                )?)));
-            }
-        } else {
-            return Ok(Some(Box::new(CpuYoloDetector::with_config(
-                model_path,
-                confidence,
-                Vec::new(),
-            )?)));
-        }
+        let options = reco_detect::OrtSessionOptions {
+            dxgi_adapter_index: target.gpu().and_then(|g| g.dxgi_adapter_index()),
+            ..Default::default()
+        };
+        let session = reco_detect::OrtSession::load(&config.model_path, &options)?;
+        let hints = SessionHints {
+            labels: session.class_names().to_vec(),
+            preferred_input_size: session.preferred_input_size(),
+            end2end: session.is_end2end(),
+        };
+        build_session_detector(
+            Box::new(session),
+            hints,
+            config,
+            sizes,
+            source_is_gpu_resident,
+            target,
+        )
     }
-    log::warn!(
-        "Autocam: no detector available for model {model_path} and selected input residency"
-    );
-    Ok(None)
+
+    #[cfg(not(feature = "ort"))]
+    {
+        log::warn!(
+            "Autocam: no detector available for model {} and selected input residency",
+            config.model_path.display()
+        );
+        Ok(None)
+    }
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(any(
+    feature = "ort",
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios"))
+))]
+struct SessionHints {
+    labels: Vec<String>,
+    preferred_input_size: Option<(u32, u32)>,
+    end2end: Option<bool>,
+}
+
+#[cfg(any(
+    feature = "ort",
+    all(feature = "coreml", any(target_os = "macos", target_os = "ios"))
+))]
+fn build_session_detector(
+    session: Box<dyn reco_core::detect::inference::InferenceSession>,
+    mut hints: SessionHints,
+    config: &AutocamConfig,
+    sizes: &[(u32, u32)],
+    source_is_gpu_resident: bool,
+    target: &reco_core::Session,
+) -> Result<Option<Box<dyn reco_core::detect::detector::Detector>>, Box<dyn std::error::Error>> {
+    let confidence = config.confidence_threshold.unwrap_or(0.10);
+    if hints.labels.is_empty() {
+        hints.labels = reco_detect::read_labels_file(config.model_path.with_extension("labels"));
+    }
+    let head = match &config.detector_head {
+        Some(head) => head.clone(),
+        None => reco_detect::infer_detector_head_with_end2end(
+            session.as_ref(),
+            confidence,
+            &hints.labels,
+            hints.end2end,
+        )?,
+    };
+    let default_size = hints.preferred_input_size.unwrap_or((1280, 1280));
+    let mut detector = reco_detect::SessionDetector::with_default_input_size(
+        session,
+        head,
+        hints.labels,
+        default_size,
+    )?
+    .with_source_sizes(sizes.to_vec())?;
+    detector.warmup()?;
+    if source_is_gpu_resident && let Some(gpu) = target.gpu() {
+        detector = detector.with_wgpu(gpu.clone())?;
+    }
+    Ok(Some(Box::new(detector)))
+}
+
+#[cfg(feature = "detectors")]
 fn attach_control(
     target: &mut reco_core::Session,
     config: &AutocamConfig,
@@ -364,7 +458,7 @@ fn attach_control(
 /// class entirely (e.g. don't attach a player provider for a model with
 /// no player class). This is the signal that drives field-mode's
 /// adaptive wiring.
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 fn resolve_class_id(class_names: &[String], candidates: &[&str]) -> Option<u16> {
     candidates.iter().find_map(|candidate| {
         class_names
@@ -375,7 +469,7 @@ fn resolve_class_id(class_names: &[String], candidates: &[&str]) -> Option<u16> 
 }
 
 /// [`resolve_class_id`] with a COCO-index fallback for the ball tracker. Logs when the fallback is used so a mislabeled or label-less model is visible.
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 fn resolve_or(class_names: &[String], candidates: &[&str], default_id: u16) -> u16 {
     resolve_class_id(class_names, candidates).unwrap_or_else(|| {
         log::warn!(
@@ -386,15 +480,12 @@ fn resolve_or(class_names: &[String], candidates: &[&str], default_id: u16) -> u
     })
 }
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
+#[cfg(feature = "detectors")]
 fn roi_player_class(class_names: &[String]) -> Option<u16> {
     resolve_class_id(class_names, &["person"]).or_else(|| class_names.is_empty().then_some(0))
 }
 
-#[cfg(all(
-    test,
-    any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")
-))]
+#[cfg(all(test, feature = "detectors"))]
 mod setup_tests;
 
 #[cfg(test)]

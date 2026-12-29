@@ -15,9 +15,29 @@
 mod catalog;
 pub mod decode;
 mod detectors;
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(
+    all(
+        feature = "gpu",
+        feature = "ort",
+        any(target_os = "linux", target_os = "windows")
+    ),
+    all(
+        feature = "gpu",
+        any(feature = "coreml", feature = "ort"),
+        target_os = "macos"
+    ),
+    feature = "tensorrt-native",
+    test
+))]
 mod letterbox;
-#[cfg(all(test, not(all(feature = "gpu", feature = "ort", target_os = "macos"))))]
+#[cfg(all(
+    test,
+    not(all(
+        feature = "gpu",
+        any(feature = "coreml", feature = "ort"),
+        target_os = "macos"
+    ))
+))]
 #[path = "metal_compute/params.rs"]
 mod metal_params;
 #[cfg(feature = "ort")]
@@ -44,24 +64,38 @@ mod probe;
     any(feature = "ort", feature = "tensorrt-native", test)
 ))]
 mod cuda_kernels;
-// CoreML inference wrap (Apple Neural Engine / GPU / CPU).
-#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
+// Standalone native CoreML inference (Apple Neural Engine / GPU / CPU).
+#[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
 mod coreml_inference;
 // Metal compute pipeline (NV12 → CHW f32 preprocess).
-#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
+#[cfg(all(
+    feature = "gpu",
+    any(feature = "coreml", feature = "ort"),
+    target_os = "macos"
+))]
 mod metal_compute;
 // wgpu compute preprocessing (NV12 → CHW f32). Universal path for
 // DirectML / non-CUDA detection on any GPU with wgpu support.
 #[cfg(feature = "gpu")]
 pub mod wgpu_preprocess;
 
-// Re-export detector types at crate root for convenience.
+// Re-export portable sessions and composable detectors at crate root.
+#[cfg(all(feature = "coreml", any(target_os = "macos", target_os = "ios")))]
+pub use coreml_inference::{CoreMlComputeUnits, CoreMlSession, CoreMlSessionOptions};
 #[cfg(feature = "ort")]
 pub use detectors::cpu::CpuYoloDetector;
-#[cfg(all(feature = "gpu", feature = "ort", target_os = "macos"))]
+pub use detectors::generic::{
+    DetectorHead, SessionDetector, infer_detector_head, infer_detector_head_with_end2end,
+    inspect_image_input,
+};
+#[cfg(all(
+    feature = "gpu",
+    any(feature = "coreml", feature = "ort"),
+    target_os = "macos"
+))]
 pub use detectors::metal::MetalYoloDetector;
 #[cfg(feature = "ncnn")]
-pub use detectors::ncnn::NcnnYoloDetector;
+pub use detectors::ncnn::{NcnnSession, NcnnYoloDetector};
 #[cfg(all(
     feature = "gpu",
     feature = "ort",
@@ -69,12 +103,12 @@ pub use detectors::ncnn::NcnnYoloDetector;
 ))]
 pub use detectors::ort_gpu::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
-pub use detectors::trt::TrtGpuDetector;
+pub use detectors::trt::{TrtGpuDetector, TrtSession};
 
 // Re-export shared utilities and runtime capability probes.
 pub use detectors::read_labels_file;
 #[cfg(feature = "ort")]
-pub use ort_session::SessionError;
+pub use ort_session::{DevicePreference, OrtSession, OrtSessionOptions, SessionError};
 pub use probe::{
     AiProbeResult, DetectorBackendStatus, DetectorCapabilities, probe_capabilities,
     probe_execution_providers,
@@ -89,4 +123,25 @@ pub use probe::{
 #[doc(hidden)]
 pub fn __fuzz_parse_names_dict_string(names: &str) -> Option<Vec<String>> {
     detectors::names::parse_names_dict_string(names)
+}
+
+/// Return tuple for [`__fuzz_validate_coreml_tensor_layout`].
+#[doc(hidden)]
+pub type __FuzzCoreMlLayout = (Vec<usize>, Vec<usize>, usize, usize, bool);
+
+/// Fuzz entry-point re-export for CoreML arbitrary-rank tensor stride validation.
+#[doc(hidden)]
+pub fn __fuzz_validate_coreml_tensor_layout(
+    shape: &[i64],
+    strides: &[i64],
+    count: i64,
+) -> Result<__FuzzCoreMlLayout, String> {
+    let layout = detectors::validate_coreml_tensor_layout(shape, strides, count)?;
+    Ok((
+        layout.shape,
+        layout.strides,
+        layout.logical_elements,
+        layout.required_elements,
+        layout.contiguous,
+    ))
 }

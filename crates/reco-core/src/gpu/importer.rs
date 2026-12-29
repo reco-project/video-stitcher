@@ -1544,7 +1544,7 @@ impl NativeImporter {
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    fn import_metal_frame(
+    pub(crate) fn import_metal_frame(
         &mut self,
         gpu: &GpuContext,
         cameras: &[reco_interop::metal::RetainedCVPixelBuffer],

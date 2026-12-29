@@ -416,7 +416,8 @@ struct AppState {
 
 /// Runtime AI capability summary.
 ///
-/// Report registered ORT providers before model-specific initialization.
+/// Reports compiled native inference backends and registered ORT execution
+/// providers before model-specific initialization.
 ///
 /// Returns `(status_text, any_detector_available)`.
 fn ai_capability_summary() -> (String, bool) {
@@ -425,24 +426,25 @@ fn ai_capability_summary() -> (String, bool) {
 
     #[cfg(feature = "autocam")]
     {
-        let probe = reco_detect::probe_execution_providers();
-        if !probe.is_available() {
-            return (
-                format!(
-                    "AI: unavailable ({})",
-                    probe
-                        .errors
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "no execution providers loaded".into())
-                ),
-                false,
-            );
+        let caps = reco_detect::probe_capabilities();
+        let mut active: Vec<String> = caps
+            .compiled_backends
+            .iter()
+            .filter(|b| b.runtime != "ONNX Runtime")
+            .map(|b| b.name.to_string())
+            .collect();
+        if let Some(ort) = &caps.ort_probe {
+            active.extend(ort.providers.iter().cloned());
         }
-        (
-            format!("AI providers: {}", probe.providers.join(", ")),
-            true,
-        )
+        if active.is_empty() {
+            let reason = caps
+                .ort_probe
+                .as_ref()
+                .and_then(|p| p.errors.first().cloned())
+                .unwrap_or_else(|| "no inference backends compiled or loaded".into());
+            return (format!("AI: unavailable ({reason})"), false);
+        }
+        (format!("AI providers: {}", active.join(", ")), true)
     }
 }
 

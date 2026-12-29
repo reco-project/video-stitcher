@@ -87,49 +87,6 @@ impl CpuYoloDetector {
         self.input_size
     }
 
-    fn run_tensor(
-        &mut self,
-        camera: CameraIndex,
-        data: &[f32],
-        scale: f32,
-        pad_x: f32,
-        pad_y: f32,
-        src_width: u32,
-        src_height: u32,
-    ) -> Result<Vec<Detection>, DetectorError> {
-        let sz = self.input_size as usize;
-        let input_tensor = TensorRef::from_array_view(([1, 3, sz, sz], data))
-            .map_err(|e| DetectorError::InferenceFailed(format!("tensor build: {e}")))?;
-
-        let outputs = {
-            reco_core::profile_scope!("yolo_inference");
-            self.session
-                .run(ort::inputs![input_tensor])
-                .map_err(|e| DetectorError::InferenceFailed(format!("ort run: {e}")))?
-        };
-
-        let (shape, slice) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| DetectorError::InferenceFailed(format!("output extract: {e}")))?;
-        let n = super::detection_count(shape)?;
-
-        let detections = postprocess(
-            slice,
-            n,
-            camera,
-            self.confidence_threshold,
-            scale,
-            pad_x,
-            pad_y,
-            src_width,
-            src_height,
-        );
-        drop(outputs);
-
-        super::log_detections("", camera, &detections, &self.labels);
-        Ok(detections)
-    }
-
     /// CPU YUV preprocessing and inference, preserving inference errors for the caller.
     fn detect_raw(
         &mut self,
@@ -215,41 +172,6 @@ impl CpuYoloDetector {
         super::log_detections("", camera, &detections, &self.labels);
         Ok(detections)
     }
-
-    fn detect_preprocessed(
-        &mut self,
-        camera: CameraIndex,
-        data: &[f32],
-        input_size: u32,
-        src_width: u32,
-        src_height: u32,
-    ) -> Result<Vec<Detection>, DetectorError> {
-        reco_core::profile_scope!("yolo_detect_preprocessed");
-
-        if input_size != self.input_size {
-            return Err(DetectorError::InferenceFailed(
-                "preprocessed tensor dimensions do not match the model".into(),
-            ));
-        }
-        let layout = crate::letterbox::Letterbox::new((src_width, src_height), input_size)?;
-        let expected = 3 * (input_size as usize) * (input_size as usize);
-        if data.len() != expected {
-            return Err(DetectorError::InferenceFailed(format!(
-                "PreprocessedChw: expected {expected} floats, got {}",
-                data.len()
-            )));
-        }
-
-        self.run_tensor(
-            camera,
-            data,
-            layout.scale,
-            layout.pad_x as f32,
-            layout.pad_y as f32,
-            src_width,
-            src_height,
-        )
-    }
 }
 
 impl Detector for CpuYoloDetector {
@@ -273,12 +195,6 @@ impl Detector for CpuYoloDetector {
                 width,
                 height,
             } => self.detect_rgba(camera, data, *width, *height),
-            DetectorFrame::PreprocessedChw {
-                data,
-                input_size,
-                src_width,
-                src_height,
-            } => self.detect_preprocessed(camera, data, *input_size, *src_width, *src_height),
             _ => Err(DetectorError::UnsupportedFrameKind),
         }
     }
@@ -306,26 +222,16 @@ mod tests {
     use reco_core::render::color::{YuvColor, YuvMatrix};
 
     #[test]
-    fn preprocessed_coordinates_match_integer_padding_when_shapes_alternate() {
+    fn raw_yuv_coordinates_match_integer_padding_when_shapes_alternate() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("tensor-probe.onnx");
         std::fs::write(&model, super::super::tensor_probe::MODEL).unwrap();
         let mut detector = CpuYoloDetector::with_config(&model, 0.1, Vec::new()).unwrap();
-        // Exactly representable by both FP16 providers and the CPU provider.
-        let tensor = vec![0.75; 3 * 16 * 16];
         for (camera, size, expected) in [
             (0, (6, 4), (0.46875, 0.609375)),
             (1, (4, 6), (0.515625, 0.53125)),
             (0, (6, 4), (0.46875, 0.609375)),
         ] {
-            let detections = detector
-                .detect_preprocessed(camera, &tensor, 16, size.0, size.1)
-                .unwrap();
-            assert_eq!(detections.len(), 1);
-            assert_eq!(detections[0].camera, camera);
-            assert!((detections[0].center_x - expected.0).abs() < 1e-6);
-            assert!((detections[0].center_y - expected.1).abs() < 1e-6);
-            assert!((detections[0].confidence - 0.75).abs() < 1e-5);
             let y = vec![200; (size.0 * size.1) as usize];
             let uv = vec![128; (size.0 * size.1 / 2) as usize];
             let raw = YuvView::packed_nv12(
@@ -341,15 +247,9 @@ mod tests {
             );
             let raw_detections = detector.detect_raw(camera, &raw).unwrap();
             assert_eq!(raw_detections.len(), 1);
+            assert_eq!(raw_detections[0].camera, camera);
             assert!((raw_detections[0].center_x - expected.0).abs() < 1e-6);
             assert!((raw_detections[0].center_y - expected.1).abs() < 1e-6);
         }
-        assert!(detector.detect_preprocessed(0, &tensor, 8, 6, 4).is_err());
-        assert!(detector.detect_preprocessed(0, &tensor, 16, 0, 4).is_err());
-        assert!(
-            detector
-                .detect_preprocessed(0, &tensor[..10], 16, 6, 4)
-                .is_err()
-        );
     }
 }

@@ -16,18 +16,17 @@ reco-core = { path = "../reco-core", default-features = false }
 # unification. Needed for Jetson builds where prebuilt ort-sys
 # references glibc symbols the Tegra host doesn't have.
 reco-detect = { path = "../reco-detect", default-features = false, optional = true }
-wgpu = { version = "28", optional = true }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 
 [features]
-default = ["ort"]
+default = ["ort", "coreml"]
 # Detector adapters include GPU preprocessing; tracking, panning and ROI need neither GPU nor inference libraries.
-detectors = ["dep:reco-detect", "reco-detect/gpu", "dep:wgpu", "reco-core/gpu"]
+detectors = ["dep:reco-detect", "reco-detect/gpu", "reco-core/gpu"]
 ort = ["detectors", "reco-detect/ort"]
 cuda = ["ort", "reco-detect/cuda"]
 tensorrt = ["ort", "reco-detect/tensorrt"]
-coreml = ["ort", "reco-detect/coreml"]
+coreml = ["detectors", "reco-detect/coreml"]
 directml = ["ort", "reco-detect/directml"]
 load-dynamic = ["ort", "reco-detect/load-dynamic"]
 tensorrt-native = ["detectors", "reco-detect/tensorrt-native"]

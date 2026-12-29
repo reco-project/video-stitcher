@@ -1,12 +1,6 @@
-//! Shared ORT session creation and caching utilities.
-//!
-//! Used by `CpuYoloDetector`, `OrtGpuDetector`, and
-//! `MetalYoloDetector` (macOS) to avoid duplicating session builder
-//! setup and model metadata extraction.
+//! Shared ORT session builder, execution-provider probing, and caching.
 
 use std::path::Path;
-#[cfg(any(feature = "tensorrt", feature = "coreml"))]
-use std::path::PathBuf;
 
 use ort::session::Session;
 use ort::session::builder::SessionBuilder;
@@ -16,6 +10,9 @@ use crate::probe::AiProbeResult;
 
 #[cfg(feature = "tensorrt")]
 mod cache;
+mod session;
+
+pub use session::{DevicePreference, OrtSession, OrtSessionOptions};
 
 /// Errors from ORT session creation.
 ///
@@ -174,8 +171,8 @@ fn probe_ort_dylib() -> Result<(), String> {
 /// Falls back to `{temp_dir}/reco/{subdir}` if the platform cache directory
 /// is unavailable. Creates the directory (with 0o700 permissions on Unix)
 /// if it does not already exist.
-#[cfg(any(feature = "tensorrt", feature = "coreml"))]
-fn reco_cache_dir(subdir: &str) -> PathBuf {
+#[cfg(feature = "tensorrt")]
+fn reco_cache_dir(subdir: &str) -> std::path::PathBuf {
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("reco").join(subdir);
 
@@ -458,6 +455,14 @@ pub(crate) fn session_builder(
     cuda_input: bool,
     model_path: Option<&Path>,
 ) -> Result<(SessionBuilder, AiProbeResult), SessionError> {
+    session_builder_with_options(cuda_input, model_path, &OrtSessionOptions::default())
+}
+
+pub(crate) fn session_builder_with_options(
+    cuda_input: bool,
+    model_path: Option<&Path>,
+    options: &OrtSessionOptions,
+) -> Result<(SessionBuilder, AiProbeResult), SessionError> {
     // Session::builder() must not run when the runtime cannot load: ort's
     // failing init self-deadlocks/panics without our preflight gate (#446),
     // so ort_environment() is the only safe way to initialize and retrieve
@@ -471,22 +476,96 @@ pub(crate) fn session_builder(
         providers: Vec::new(),
         errors: Vec::new(),
     };
-    for (name, supports_cuda, provider) in configured_providers(model_path)? {
-        if cuda_input && !supports_cuda {
-            continue;
+
+    if options.preferred_device != DevicePreference::Cpu {
+        // Optional runtime-loaded plugin EPs (e.g. NvTensorRTRTX, OpenVINO, MIGraphX, WebGPU).
+        // ORT rejects duplicate library registration per process, so track registered names
+        // globally and always proceed to device attachment on subsequent sessions.
+        static REGISTERED_EP_LIBS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        > = std::sync::OnceLock::new();
+        for (name, lib_path) in &options.plugin_eps {
+            let mut reg_guard = REGISTERED_EP_LIBS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ready = if reg_guard.contains(name) {
+                true
+            } else {
+                match env.register_ep_library(name, lib_path) {
+                    Ok(()) => {
+                        reg_guard.insert(name.clone());
+                        true
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "ORT: plugin EP library '{name}' ({}) registration failed: {err}",
+                            lib_path.display()
+                        );
+                        report.errors.push(format!("{name}: {err}"));
+                        false
+                    }
+                }
+            };
+            drop(reg_guard);
+            if ready {
+                let matching: Vec<_> = env
+                    .devices()
+                    .filter(|dev| {
+                        dev.ep()
+                            .ok()
+                            .is_some_and(|ep| ep.eq_ignore_ascii_case(name) || ep.contains(name))
+                    })
+                    .take(1)
+                    .collect();
+                if let Some(dev) = matching.into_iter().next() {
+                    builder = match builder.with_devices([dev], None) {
+                        Ok(b) => {
+                            log::info!("ORT: plugin EP '{name}' attached");
+                            report.providers.push(name.clone());
+                            b
+                        }
+                        Err(err) => {
+                            log::warn!("ORT: plugin EP '{name}' attach failed: {err}");
+                            report.errors.push(format!("{name}: {err}"));
+                            err.recover()
+                        }
+                    };
+                }
+            }
         }
-        builder = match builder.with_execution_providers([provider.error_on_failure()]) {
-            Ok(builder) => {
-                log::info!("ORT: {name} execution provider registered");
-                report.providers.push(name.into());
-                builder
+
+        let mut dml_registered = false;
+        for (name, supports_cuda, provider) in
+            configured_providers(model_path, options.dxgi_adapter_index)?
+        {
+            if cuda_input && !supports_cuda {
+                continue;
             }
-            Err(error) => {
-                log::warn!("ORT: {name} registration failed: {error}");
-                report.errors.push(format!("{name}: {error}"));
-                error.recover()
-            }
-        };
+            builder = match builder.with_execution_providers([provider.error_on_failure()]) {
+                Ok(builder) => {
+                    log::info!("ORT: {name} execution provider registered");
+                    if name == "DirectML" {
+                        dml_registered = true;
+                    }
+                    report.providers.push(name.into());
+                    builder
+                }
+                Err(error) => {
+                    log::warn!("ORT: {name} registration failed: {error}");
+                    report.errors.push(format!("{name}: {error}"));
+                    error.recover()
+                }
+            };
+        }
+        // Microsoft DirectML docs require disabling memory patterns and parallel execution.
+        if dml_registered {
+            builder = builder
+                .with_memory_pattern(false)
+                .map_err(ort::Error::from)?
+                .with_parallel_execution(false)
+                .map_err(ort::Error::from)?;
+        }
     }
     if cuda_input && report.providers.is_empty() {
         return Err(SessionError::RuntimeUnavailable(format!(
@@ -501,11 +580,17 @@ pub(crate) fn session_builder(
 
 fn configured_providers(
     model_path: Option<&Path>,
+    dxgi_adapter_index: Option<u32>,
 ) -> Result<Vec<(&'static str, bool, ort::ep::ExecutionProviderDispatch)>, SessionError> {
     use crate::catalog::{ALL_DETECTOR_BACKENDS, OrtExecutionProvider};
 
     #[cfg(not(feature = "tensorrt"))]
     let _ = model_path;
+    #[cfg(not(all(
+        target_os = "windows",
+        not(any(feature = "tensorrt", feature = "cuda"))
+    )))]
+    let _ = dxgi_adapter_index;
 
     let mut providers = Vec::new();
     for spec in ALL_DETECTOR_BACKENDS.iter().filter(|s| s.is_compiled()) {
@@ -552,22 +637,6 @@ fn configured_providers(
                     None
                 }
             }
-            OrtExecutionProvider::CoreMl => {
-                #[cfg(feature = "coreml")]
-                {
-                    let cache = reco_cache_dir("coreml-cache");
-                    Some(
-                        ort::ep::CoreML::default()
-                            .with_compute_units(ort::ep::coreml::ComputeUnits::All)
-                            .with_model_cache_dir(cache.to_string_lossy())
-                            .build(),
-                    )
-                }
-                #[cfg(not(feature = "coreml"))]
-                {
-                    None
-                }
-            }
             OrtExecutionProvider::DirectMl => {
                 // DirectML is mutually exclusive with TensorRT and CUDA in the same
                 // ORT session (enforced in `DetectorBackendSpec::is_compiled()`).
@@ -576,7 +645,16 @@ fn configured_providers(
                     not(any(feature = "tensorrt", feature = "cuda"))
                 ))]
                 {
-                    Some(ort::ep::DirectML::default().build())
+                    let dml = match dxgi_adapter_index.and_then(|idx| i32::try_from(idx).ok()) {
+                        Some(device_id) => {
+                            log::info!("ORT: DirectML targeting DXGI adapter index {device_id}");
+                            ort::ep::DirectML::default().with_device_id(device_id)
+                        }
+                        None => ort::ep::DirectML::default().with_performance_preference(
+                            ort::ep::directml::PerformancePreference::HighPerformance,
+                        ),
+                    };
+                    Some(dml.build())
                 }
                 #[cfg(not(all(
                     target_os = "windows",
@@ -596,15 +674,13 @@ fn configured_providers(
     Ok(providers)
 }
 
-fn create_session(
+fn build_raw_session(
     model_path: &Path,
-    fallback_labels: Vec<String>,
     cuda_input: bool,
-) -> Result<CreatedOrtSession, SessionError> {
-    if let Some(msg) = crate::detectors::uncompiled_coreml_package_error(model_path) {
-        return Err(SessionError::UnsupportedModel(msg));
-    }
-    let (mut builder, report) = session_builder(cuda_input, Some(model_path))?;
+    options: &OrtSessionOptions,
+) -> Result<(Session, EpPlacementSummary), SessionError> {
+    let (mut builder, report) =
+        session_builder_with_options(cuda_input, Some(model_path), options)?;
     builder = match builder.with_config_entry("session.record_ep_graph_assignment_info", "1") {
         Ok(b) => b,
         Err(err) => {
@@ -677,6 +753,19 @@ fn create_session(
         PlacementKind::AcceleratedOnly | PlacementKind::CpuOnly | PlacementKind::RegisteredOnly => {
         }
     }
+    Ok((session, placement))
+}
+
+fn create_session(
+    model_path: &Path,
+    fallback_labels: Vec<String>,
+    cuda_input: bool,
+) -> Result<CreatedOrtSession, SessionError> {
+    if let Some(msg) = crate::detectors::coreml_model_on_ort_error(model_path) {
+        return Err(SessionError::UnsupportedModel(msg));
+    }
+    let (session, placement) =
+        build_raw_session(model_path, cuda_input, &OrtSessionOptions::default())?;
 
     // Extract input size from model metadata (BCHW layout).
     if session.inputs().len() != 1 || session.outputs().len() != 1 {
@@ -726,324 +815,4 @@ fn create_session(
 mod provider_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn create_ort_session_nonexistent_model_returns_error() {
-        let path = PathBuf::from("/tmp/this_model_does_not_exist_12345.onnx");
-        let result = create_ort_session(&path, Vec::new());
-        assert!(
-            result.is_err(),
-            "loading a nonexistent model should return an error"
-        );
-    }
-
-    #[test]
-    fn create_ort_session_rejects_uncompiled_mlpackage_with_compiler_hint() {
-        let err = create_ort_session(Path::new("models/ball.mlpackage"), Vec::new())
-            .err()
-            .expect(".mlpackage must be rejected before entering ORT");
-        assert!(
-            matches!(err, SessionError::UnsupportedModel(_)),
-            "expected UnsupportedModel, got {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("xcrun coremlcompiler compile"), "{msg}");
-        assert!(msg.contains("ball.mlmodelc"), "{msg}");
-    }
-
-    #[test]
-    fn ort_gate_returns_same_verdict_on_repeat_calls() {
-        // The second call must return (not deadlock) and agree with the
-        // first - the load-dynamic missing-library case wedges ort's
-        // once-lock if Session::builder is entered twice (#446).
-        let first = ort_runtime_available();
-        let second = ort_runtime_available();
-        assert_eq!(first.is_ok(), second.is_ok());
-    }
-
-    #[test]
-    fn ort_api_version_matches_pinned_desktop_runtime() {
-        // Desktop packaging (`scripts/*-desktop.json`, `release.yml`) pins
-        // ONNX Runtime 1.24.4. Keep ort's C API target at 24 unless the
-        // bundled runtimes are upgraded in lockstep.
-        assert_eq!(ort::MINOR_VERSION, 24);
-    }
-
-    #[test]
-    fn summarize_ep_placement_covers_pure_gpu_full_cpu_fallback_and_mixed_gpu_cpu() {
-        let trt_cuda_report = AiProbeResult {
-            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
-            errors: Vec::new(),
-        };
-
-        // (a) Pure GPU placement (single GPU EP and multi-EP GPU placement).
-        let pure_cuda = summarize_ep_placement(
-            Some(&[("CUDAExecutionProvider".into(), 10)]),
-            &AiProbeResult {
-                providers: vec!["CUDA".into(), "CPU".into()],
-                errors: vec!["TensorRT: missing nvinfer".into()],
-            },
-        );
-        assert_eq!(pure_cuda.kind, PlacementKind::AcceleratedOnly);
-        assert_eq!(pure_cuda.label, "CUDA");
-        assert_eq!(
-            pure_cuda.assigned,
-            vec![ProviderNodeCount {
-                provider: "CUDA".into(),
-                nodes: 10,
-            }]
-        );
-
-        let pure_multi = summarize_ep_placement(
-            Some(&[
-                ("TensorrtExecutionProvider".into(), 2),
-                ("CUDAExecutionProvider".into(), 8),
-            ]),
-            &trt_cuda_report,
-        );
-        assert_eq!(pure_multi.kind, PlacementKind::AcceleratedOnly);
-        assert_eq!(pure_multi.label, "TensorRT + CUDA");
-        assert_eq!(
-            pure_multi.assigned,
-            vec![
-                ProviderNodeCount {
-                    provider: "TensorRT".into(),
-                    nodes: 2,
-                },
-                ProviderNodeCount {
-                    provider: "CUDA".into(),
-                    nodes: 8,
-                },
-            ]
-        );
-
-        // (b) Pure CPU fallback (registered GPU EP received 0 nodes, or all GPU EPs failed).
-        let silent_cpu_fallback = summarize_ep_placement(
-            Some(&[
-                ("CUDAExecutionProvider".into(), 0),
-                ("CPUExecutionProvider".into(), 12),
-            ]),
-            &trt_cuda_report,
-        );
-        assert_eq!(silent_cpu_fallback.kind, PlacementKind::FullCpuFallback);
-        assert_eq!(silent_cpu_fallback.label, "CPU (fallback)");
-        assert_eq!(
-            silent_cpu_fallback.assigned,
-            vec![ProviderNodeCount {
-                provider: "CPU".into(),
-                nodes: 12,
-            }]
-        );
-
-        let failed_gpu_fallback = summarize_ep_placement(
-            Some(&[("CPU".into(), 5)]),
-            &AiProbeResult {
-                providers: vec!["CPU".into()],
-                errors: vec!["TensorRT: missing".into(), "CUDA: failed".into()],
-            },
-        );
-        assert_eq!(failed_gpu_fallback.kind, PlacementKind::FullCpuFallback);
-        assert_eq!(failed_gpu_fallback.label, "CPU (fallback)");
-        assert_eq!(
-            failed_gpu_fallback.assigned,
-            vec![ProviderNodeCount {
-                provider: "CPU".into(),
-                nodes: 5,
-            }]
-        );
-
-        // Pure CPU build with no GPU provider failures.
-        let pure_cpu = summarize_ep_placement(
-            Some(&[("CPU".into(), 5)]),
-            &AiProbeResult {
-                providers: vec!["CPU".into()],
-                errors: Vec::new(),
-            },
-        );
-        assert_eq!(pure_cpu.kind, PlacementKind::CpuOnly);
-        assert_eq!(pure_cpu.label, "CPU");
-        assert_eq!(
-            pure_cpu.assigned,
-            vec![ProviderNodeCount {
-                provider: "CPU".into(),
-                nodes: 5,
-            }]
-        );
-
-        // (c) Mixed GPU + CPU placement preserves all providers and exact node counts,
-        //     surfacing partial CPU fallback without claiming full CPU fallback or hiding CPU.
-        let mixed = summarize_ep_placement(
-            Some(&[
-                ("CPUExecutionProvider".into(), 2),
-                ("TensorrtExecutionProvider".into(), 1),
-                ("CUDAExecutionProvider".into(), 3),
-                ("CUDAExecutionProvider".into(), 1),
-            ]),
-            &trt_cuda_report,
-        );
-        assert_eq!(mixed.kind, PlacementKind::MixedWithCpuFallback);
-        assert_eq!(
-            mixed.label,
-            "TensorRT=1 + CUDA=4 + CPU=2 (partial CPU fallback)"
-        );
-        assert_ne!(mixed.label, "CPU (fallback)");
-        assert_eq!(
-            mixed.assigned,
-            vec![
-                ProviderNodeCount {
-                    provider: "TensorRT".into(),
-                    nodes: 1,
-                },
-                ProviderNodeCount {
-                    provider: "CUDA".into(),
-                    nodes: 4,
-                },
-                ProviderNodeCount {
-                    provider: "CPU".into(),
-                    nodes: 2,
-                },
-            ]
-        );
-
-        // Assignment info unavailable: label honestly as registered rather than active.
-        let registered_only = summarize_ep_placement(None, &trt_cuda_report);
-        assert_eq!(registered_only.kind, PlacementKind::RegisteredOnly);
-        assert_eq!(registered_only.label, "TensorRT + CUDA (registered)");
-        assert!(registered_only.assigned.is_empty());
-
-        assert_eq!(
-            normalize_ort_ep_name("TensorrtExecutionProvider"),
-            "TensorRT"
-        );
-        assert_eq!(normalize_ort_ep_name("CUDAExecutionProvider"), "CUDA");
-        assert_eq!(normalize_ort_ep_name("CoreMLExecutionProvider"), "CoreML");
-        assert_eq!(normalize_ort_ep_name("DmlExecutionProvider"), "DirectML");
-        assert_eq!(normalize_ort_ep_name("CPUExecutionProvider"), "CPU");
-    }
-
-    #[test]
-    fn ep_placement_summary_canonicalizes_accelerator_ordering() {
-        let report_trt_first = AiProbeResult {
-            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
-            errors: Vec::new(),
-        };
-        let report_cuda_first = AiProbeResult {
-            providers: vec!["CUDA".into(), "TensorRT".into(), "CPU".into()],
-            errors: Vec::new(),
-        };
-
-        // Reversed [CUDA, TensorRT] vs [TensorRT, CUDA] produce identical labels and vectors.
-        let a = summarize_ep_placement(
-            Some(&[
-                ("CUDAExecutionProvider".into(), 8),
-                ("TensorrtExecutionProvider".into(), 2),
-            ]),
-            &report_cuda_first,
-        );
-        let b = summarize_ep_placement(
-            Some(&[
-                ("TensorrtExecutionProvider".into(), 2),
-                ("CUDAExecutionProvider".into(), 8),
-            ]),
-            &report_trt_first,
-        );
-        assert_eq!(a.kind, PlacementKind::AcceleratedOnly);
-        assert_eq!(a.label, "TensorRT + CUDA");
-        assert_eq!(a.label, b.label);
-        assert_eq!(a.assigned, b.assigned);
-        assert_eq!(
-            a.assigned,
-            vec![
-                ProviderNodeCount {
-                    provider: "TensorRT".into(),
-                    nodes: 2,
-                },
-                ProviderNodeCount {
-                    provider: "CUDA".into(),
-                    nodes: 8,
-                },
-            ]
-        );
-
-        // Mixed GPU + CPU permutations also match identically, with CPU always last.
-        let mixed_a = summarize_ep_placement(
-            Some(&[
-                ("CPUExecutionProvider".into(), 3),
-                ("CUDAExecutionProvider".into(), 7),
-                ("TensorrtExecutionProvider".into(), 4),
-            ]),
-            &report_cuda_first,
-        );
-        let mixed_b = summarize_ep_placement(
-            Some(&[
-                ("TensorrtExecutionProvider".into(), 4),
-                ("CPUExecutionProvider".into(), 3),
-                ("CUDAExecutionProvider".into(), 7),
-            ]),
-            &report_trt_first,
-        );
-        assert_eq!(mixed_a.kind, PlacementKind::MixedWithCpuFallback);
-        assert_eq!(
-            mixed_a.label,
-            "TensorRT=4 + CUDA=7 + CPU=3 (partial CPU fallback)"
-        );
-        assert_eq!(mixed_a.label, mixed_b.label);
-        assert_eq!(mixed_a.assigned, mixed_b.assigned);
-
-        // Full canonical precedence: TensorRT -> CUDA -> CoreML -> DirectML -> others lex -> CPU.
-        let full = summarize_ep_placement(
-            Some(&[
-                ("ROCMExecutionProvider".into(), 1),
-                ("CPUExecutionProvider".into(), 2),
-                ("DmlExecutionProvider".into(), 3),
-                ("OpenVINOExecutionProvider".into(), 4),
-                ("CoreMLExecutionProvider".into(), 5),
-                ("CUDAExecutionProvider".into(), 6),
-                ("TensorrtExecutionProvider".into(), 7),
-            ]),
-            &report_trt_first,
-        );
-        let providers: Vec<&str> = full.assigned.iter().map(|p| p.provider.as_str()).collect();
-        assert_eq!(
-            providers,
-            vec![
-                "TensorRT", "CUDA", "CoreML", "DirectML", "OpenVINO", "ROCM", "CPU"
-            ]
-        );
-
-        // Registered-only fallback also canonicalizes provider order.
-        let reg_a = summarize_ep_placement(None, &report_cuda_first);
-        let reg_b = summarize_ep_placement(None, &report_trt_first);
-        assert_eq!(reg_a.label, "TensorRT + CUDA (registered)");
-        assert_eq!(reg_a.label, reg_b.label);
-    }
-
-    #[test]
-    fn post_load_ep_graph_assignment_reports_real_ort_nodes() {
-        if ort_runtime_available().is_err() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("identity.onnx");
-        std::fs::write(&model, provider_tests::IDENTITY).unwrap();
-        let created = create_ort_session(&model, Vec::new()).unwrap();
-        let assigned = assigned_execution_providers(&created.session).unwrap();
-        assert!(
-            !assigned.is_empty(),
-            "ORT 1.24 should report post-load graph assignment when enabled"
-        );
-        assert!(
-            !created.placement.assigned.is_empty(),
-            "EpPlacementSummary should preserve post-load provider node counts"
-        );
-        assert_ne!(
-            created.placement.kind,
-            PlacementKind::RegisteredOnly,
-            "expected post-load assigned EP rather than pre-load registered fallback, got {}",
-            created.placement.label
-        );
-    }
-}
+mod tests;

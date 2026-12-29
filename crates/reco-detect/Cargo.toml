@@ -10,12 +10,12 @@ description = "Detection backends for reco: YOLO (CPU/GPU/TensorRT/Metal), futur
 links = "tensorrt_wrapper"
 
 [features]
-default = ["gpu", "ort"]
+default = ["gpu", "ort", "coreml"]
 gpu = ["dep:wgpu", "reco-core/gpu", "reco-interop/gpu"]
-ort = ["dep:ort", "dep:dirs"]
+ort = ["dep:ort", "dep:dirs", "dep:half"]
 cuda = ["gpu", "ort", "ort/cuda"]
 tensorrt = ["gpu", "ort", "ort/tensorrt", "dep:hmac-sha256"]
-coreml = ["ort", "ort/coreml"]
+coreml = ["dep:dirs", "dep:hmac-sha256"]
 directml = ["ort", "ort/directml"]
 load-dynamic = ["ort", "ort/load-dynamic", "dep:libloading"]
 tensorrt-native = ["gpu", "dep:libloading"]
@@ -32,6 +32,7 @@ reco-interop = { path = "../reco-interop", default-features = false }
 ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = [
     "std",
     "ndarray",
+    "half",
     "tracing",
     "download-binaries",
     "tls-native",
@@ -39,6 +40,7 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
     "api-24",
 ] }
 dirs = { version = "6", optional = true }
+half = { version = "2", optional = true }
 hmac-sha256 = { version = "1.1.14", optional = true }
 libloading = { version = "0.9", optional = true }
 wgpu = { version = "28", optional = true }
@@ -65,15 +67,21 @@ block2 = "0.6"
 foreign-types = "0.5"
 metal = "0.33"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSObject"] }
+objc2-foundation = { version = "0.3", features = ["NSObject", "NSRange", "NSValue"] }
 objc2-metal = "0.3"
 objc2-core-ml = { version = "0.3", features = [
     "MLModel",
+    "MLModelDescription",
+    "MLFeatureDescription",
     "MLMultiArray",
+    "MLMultiArrayConstraint",
+    "MLMultiArrayShapeConstraint",
+    "MLMultiArrayShapeConstraintType",
     "MLFeatureValue",
     "MLFeatureProvider",
     "MLDictionaryFeatureProvider",
     "MLModelConfiguration",
+    "MLModel_MLModelCompilation",
     "block2",
 ] }
 

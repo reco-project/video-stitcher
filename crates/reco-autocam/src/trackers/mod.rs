@@ -18,7 +18,7 @@ mod ball;
 mod class_provider;
 mod coaster;
 
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 pub(crate) use ball::BallTracker;
-#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+#[cfg(any(feature = "detectors", test))]
 pub(crate) use class_provider::ClassProvider;
