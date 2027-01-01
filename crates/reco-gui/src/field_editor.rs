@@ -1,8 +1,10 @@
-//! Four source-attached corners edited in the displayed, framed panorama.
+//! Four rig-space field corners edited in the displayed, framed panorama.
 
 use super::{AppState, PreviewBookmark, RecoApp};
 use reco_core::{
-    calibration::FieldCorners, geometry::RenderPose, projection::SourcePoint,
+    calibration::FieldCorners,
+    geometry::RenderPose,
+    projection::{RigPoint, SourcePoint},
     render::viewport::ViewportSize,
 };
 use slint::{ComponentHandle, Model};
@@ -10,34 +12,62 @@ use std::{cell::RefCell, fmt::Write, rc::Rc};
 
 pub(super) struct FieldEditor {
     bookmark: PreviewBookmark,
-    corners: Vec<SourcePoint>,
+    corners: Vec<RigPoint>,
+    far_mid: Option<SourcePoint>,
+    near_mid: Option<SourcePoint>,
+    preserve_persisted_order: bool,
 }
 
 impl FieldEditor {
     fn region(&self) -> Result<FieldCorners, String> {
-        let corners = self.corners.as_slice().try_into().map_err(|_| {
+        let corners: [RigPoint; 4] = self.corners.as_slice().try_into().map_err(|_| {
             format!(
                 "Select {} more corners around the field",
                 4 - self.corners.len()
             )
         })?;
-        let roi = FieldCorners { corners };
-        let mut cal = self.bookmark.calibration.clone();
-        cal.field_corners = Some(roi.clone());
-        cal.field_boundary().map_err(|e| e.to_string())?;
-        Ok(roi)
+        let validate_roi = |corners: [RigPoint; 4]| -> Result<FieldCorners, String> {
+            let roi = FieldCorners {
+                corners,
+                far_mid: self.far_mid,
+                near_mid: self.near_mid,
+            };
+            let mut cal = self.bookmark.calibration.clone();
+            cal.field_corners = Some(roi.clone());
+            cal.field_boundary().map_err(|e| e.to_string())?;
+            Ok(roi)
+        };
+        if !self.preserve_persisted_order {
+            let canonical = self
+                .bookmark
+                .calibration
+                .canonicalize_field_corners(corners)
+                .unwrap_or(corners);
+            return validate_roi(canonical);
+        }
+        // Preserve established corner identities on persisted fields even if framing yaw
+        // changed; only re-canonicalize if dragging crossed the cycle.
+        match validate_roi(corners) {
+            Ok(roi) => Ok(roi),
+            Err(err) => self
+                .bookmark
+                .calibration
+                .canonicalize_field_corners(corners)
+                .map_or(Err(err), validate_roi),
+        }
     }
 
     fn place(&mut self, view: (ViewportSize, RenderPose), index: i32, p: [f64; 2]) -> bool {
-        let Some(point) = self
-            .bookmark
-            .calibration
-            .pick_source_point(&view.0, view.1, p)
-        else {
+        let Some(point) = self.bookmark.calibration.pick_rig_point(&view.0, view.1, p) else {
             return false;
         };
         if index < 0 && self.corners.len() < 4 {
             self.corners.push(point);
+            if let Ok(arr) = <[RigPoint; 4]>::try_from(self.corners.as_slice())
+                && let Some(ordered) = self.bookmark.calibration.canonicalize_field_corners(arr)
+            {
+                self.corners = ordered.to_vec();
+            }
         } else if let Some(corner) = self.corners.get_mut(index as usize) {
             *corner = point;
         } else {
@@ -98,7 +128,7 @@ pub(super) fn sync(state: &mut AppState, app: &RecoApp) {
             .unwrap_or(&[]);
         for corner in corners {
             let p = cal
-                .project_source_point(*corner, &size, pose)
+                .project_rig_point(*corner, &size, pose)
                 .ok()
                 .flatten()
                 .unwrap_or([-1.0; 2]);
@@ -163,18 +193,24 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let Some(bookmark) = PreviewBookmark::capture(&state) else {
             return;
         };
-        let corners = bookmark
+        let (corners, far_mid, near_mid, preserve_persisted_order) = bookmark
             .calibration
             .field_corners
             .as_ref()
-            .map(|r| r.corners.to_vec())
-            .unwrap_or_default();
+            .map(|r| (r.corners.to_vec(), r.far_mid, r.near_mid, true))
+            .unwrap_or_else(|| (Vec::new(), None, None, false));
         state.playback.pause();
         app.set_playing(false);
         state.lens_preview_active = false;
         app.set_lens_preview_active(false);
         state.preview_dirty = true;
-        state.field_editor = Some(FieldEditor { bookmark, corners });
+        state.field_editor = Some(FieldEditor {
+            bookmark,
+            corners,
+            far_mid,
+            near_mid,
+            preserve_persisted_order,
+        });
         sync(&mut state, &app);
         state.sync_schedule();
     });
@@ -198,7 +234,7 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             let placed = editor.place(view, index, [f64::from(x), f64::from(y)]);
             sync(&mut state, &app);
             if !placed {
-                app.set_field_message("Choose a point on the visible source image".into());
+                app.set_field_message("Choose a point inside the preview viewport".into());
             }
         }
     });
@@ -235,6 +271,9 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let mut state = shared.borrow_mut();
         if let Some(editor) = &mut state.field_editor {
             editor.corners.clear();
+            editor.far_mid = None;
+            editor.near_mid = None;
+            editor.preserve_persisted_order = false;
         }
         sync(&mut state, &app);
     });
@@ -343,14 +382,27 @@ mod tests {
     }
 
     #[test]
-    fn unordered_corners_apply_without_renumbering_observations() {
+    fn unordered_corners_canonicalize_to_far_left_clockwise_order() {
         let (app, state) = editor();
         app.invoke_edit_field();
+        // Click BL, TL, BR, TR out of order; 4th placement canonicalizes to [FL, FR, NR, NL].
         for [x, y] in [[0.3, 0.65], [0.3, 0.35], [0.7, 0.65], [0.7, 0.35]] {
             app.invoke_place_field_corner(-1, x, y);
         }
         assert!(app.get_field_can_apply());
         assert!(!app.get_field_outline().is_empty());
+        let xs: Vec<f32> = (0..4)
+            .map(|i| app.get_roi_points_x().row_data(i).unwrap())
+            .collect();
+        let ys: Vec<f32> = (0..4)
+            .map(|i| app.get_roi_points_y().row_data(i).unwrap())
+            .collect();
+        for (i, [ex, ey]) in [[0.3, 0.35], [0.7, 0.35], [0.7, 0.65], [0.3, 0.65]]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((xs[i] - ex).abs() < 1e-4 && (ys[i] - ey).abs() < 1e-4);
+        }
         let selected = state
             .borrow()
             .field_editor
@@ -367,6 +419,62 @@ mod tests {
             selected.as_slice()
         );
         cal.validate().unwrap();
+    }
+
+    #[test]
+    fn off_texture_corners_pick_rig_rays_and_apply_cleanly() {
+        let (app, state) = editor();
+        {
+            let mut s = state.borrow_mut();
+            let cal = Calibration::new(
+                vec![Lens::flat(3840, 2160)],
+                Cylinder::symmetric_deg(120.0, 20.0),
+                Framing::default(),
+            );
+            let pose = RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 90.0,
+            };
+            s.calibration = Some(cal);
+            s.pose.set_pose(pose);
+            s.displayed_view = Some((
+                ViewportSize {
+                    width: 1280,
+                    height: 720,
+                },
+                pose,
+            ));
+        }
+        app.invoke_edit_field();
+        // Far corners on texture, near corners below the 20° cylinder in black canvas.
+        for [x, y] in [[0.25, 0.5], [0.75, 0.5], [0.85, 0.95], [0.15, 0.95]] {
+            app.invoke_place_field_corner(-1, x, y);
+        }
+        assert!(app.get_field_can_apply());
+        assert!(!app.get_field_outline().is_empty());
+        {
+            let s = state.borrow();
+            let corners = &s.field_editor.as_ref().unwrap().corners;
+            assert!(matches!(corners[0], RigPoint::Source(_)));
+            assert!(matches!(corners[1], RigPoint::Source(_)));
+            assert!(matches!(corners[2], RigPoint::Ray(_)));
+            assert!(matches!(corners[3], RigPoint::Ray(_)));
+        }
+        // Drag an off-texture corner and verify it updates cleanly.
+        app.invoke_place_field_corner(2, 0.82, 0.92);
+        assert!((app.get_roi_points_x().row_data(2).unwrap() - 0.82).abs() < 1e-4);
+        assert!((app.get_roi_points_y().row_data(2).unwrap() - 0.92).abs() < 1e-4);
+        app.invoke_finish_field(true);
+        assert!(!app.get_field_editing());
+        assert!(app.get_has_roi());
+        state
+            .borrow()
+            .calibration
+            .as_ref()
+            .unwrap()
+            .validate()
+            .unwrap();
     }
 
     #[test]
@@ -442,5 +550,155 @@ mod tests {
         sync(&mut state, &app);
         assert_eq!(state.field_editor.as_ref().unwrap().corners, before);
         assert!((app.get_roi_points_x().row_data(0).unwrap() - 0.32).abs() > 0.01);
+    }
+
+    #[test]
+    fn open_and_apply_preserves_persisted_touchline_midpoints() {
+        let (app, state) = editor();
+        let (size, pose) = state.borrow().displayed_view.clone().unwrap();
+        let expected = {
+            let mut s = state.borrow_mut();
+            let cal = s.calibration.as_mut().unwrap();
+            let fc = FieldCorners {
+                corners: [[0.3, 0.35], [0.7, 0.35], [0.7, 0.65], [0.3, 0.65]]
+                    .map(|p| cal.pick_rig_point(&size, pose, p).unwrap()),
+                far_mid: Some(cal.pick_source_point(&size, pose, [0.5, 0.35]).unwrap()),
+                near_mid: Some(cal.pick_source_point(&size, pose, [0.5, 0.65]).unwrap()),
+            };
+            cal.field_corners = Some(fc.clone());
+            cal.validate().unwrap();
+            fc
+        };
+
+        app.invoke_edit_field();
+        assert!(app.get_field_can_apply());
+        app.invoke_finish_field(true);
+        assert!(!app.get_field_editing());
+        assert_eq!(
+            state.borrow().calibration.as_ref().unwrap().field_corners,
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn dragging_invalid_unordered_draft_recovers_canonical_region_without_shifting_handle() {
+        let (app, state) = editor();
+        app.invoke_edit_field();
+        // Place TL, BR, TR, and a point strictly inside triangle (TL, TR, BR) -> non-convex draft stays in placement order.
+        for [x, y] in [[0.3, 0.35], [0.7, 0.65], [0.7, 0.35], [0.6, 0.45]] {
+            app.invoke_place_field_corner(-1, x, y);
+        }
+        assert!(!app.get_field_can_apply());
+        assert!(app.get_field_outline().is_empty());
+
+        // Drag handle 3 (the interior point) to BL -> recovers canonical region while handle 3 stays at BL.
+        app.invoke_place_field_corner(3, 0.3, 0.65);
+        assert!(app.get_field_can_apply());
+        assert!(!app.get_field_outline().is_empty());
+        assert!((app.get_roi_points_x().row_data(3).unwrap() - 0.3).abs() < 1e-4);
+        assert!((app.get_roi_points_y().row_data(3).unwrap() - 0.65).abs() < 1e-4);
+
+        let (size, pose) = state.borrow().displayed_view.clone().unwrap();
+        app.invoke_finish_field(true);
+        assert!(!app.get_field_editing());
+        let s = state.borrow();
+        let cal = s.calibration.as_ref().unwrap();
+        cal.validate().unwrap();
+        let saved = cal.field_corners.as_ref().unwrap().corners;
+        for (corner, [ex, ey]) in
+            saved
+                .iter()
+                .zip([[0.3, 0.35], [0.7, 0.35], [0.7, 0.65], [0.3, 0.65]])
+        {
+            let p = cal
+                .project_rig_point(*corner, &size, pose)
+                .unwrap()
+                .unwrap();
+            assert!((p[0] - ex).abs() < 1e-4 && (p[1] - ey).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn dragging_rotated_cycle_draft_canonicalizes_to_far_left_order() {
+        let (app, state) = editor();
+        app.invoke_edit_field();
+        // Place TR, BR, BL, and an interior point inside (TR, BR, BL) -> invalid draft stays in placement order.
+        for [x, y] in [[0.7, 0.35], [0.7, 0.65], [0.3, 0.65], [0.6, 0.55]] {
+            app.invoke_place_field_corner(-1, x, y);
+        }
+        assert!(!app.get_field_can_apply());
+
+        // Drag handle 3 (interior) to TL -> stored order is cyclically rotated [TR, BR, BL, TL],
+        // yet handle 3 stays at TL and region()/Apply canonicalize to [TL, TR, BR, BL].
+        app.invoke_place_field_corner(3, 0.3, 0.35);
+        assert!(app.get_field_can_apply());
+        assert!((app.get_roi_points_x().row_data(3).unwrap() - 0.3).abs() < 1e-4);
+        assert!((app.get_roi_points_y().row_data(3).unwrap() - 0.35).abs() < 1e-4);
+
+        let (size, pose) = state.borrow().displayed_view.clone().unwrap();
+        app.invoke_finish_field(true);
+        assert!(!app.get_field_editing());
+        let s = state.borrow();
+        let cal = s.calibration.as_ref().unwrap();
+        cal.validate().unwrap();
+        let saved = cal.field_corners.as_ref().unwrap().corners;
+        for (corner, [ex, ey]) in
+            saved
+                .iter()
+                .zip([[0.3, 0.35], [0.7, 0.35], [0.7, 0.65], [0.3, 0.65]])
+        {
+            let p = cal
+                .project_rig_point(*corner, &size, pose)
+                .unwrap()
+                .unwrap();
+            assert!((p[0] - ex).abs() < 1e-4 && (p[1] - ey).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn open_and_apply_preserves_corner_order_after_yaw_rotation() {
+        let (app, state) = editor();
+        let make_ray = |x: f64, y: f64, z: f64| {
+            let n = (x * x + y * y + z * z).sqrt();
+            RigPoint::Ray([x / n, y / n, z / n])
+        };
+        // Ground-plane pitch under level framing; rotating framing yaw by +90° must not
+        // relabel the established corners or break persisted touchline midpoints on Apply.
+        let persisted = FieldCorners {
+            corners: [
+                make_ray(-50.0, -6.0, -70.0),
+                make_ray(50.0, -6.0, -70.0),
+                make_ray(50.0, -6.0, -5.0),
+                make_ray(-50.0, -6.0, -5.0),
+            ],
+            far_mid: Some(SourcePoint {
+                camera: 0,
+                position: [0.5, 0.45],
+            }),
+            near_mid: Some(SourcePoint {
+                camera: 0,
+                position: [0.5, 0.65],
+            }),
+        };
+        {
+            let mut s = state.borrow_mut();
+            let cal = s.calibration.as_mut().unwrap();
+            cal.framing = Framing {
+                yaw: std::f64::consts::FRAC_PI_2,
+                tilt: 0.0,
+                roll: 0.0,
+            };
+            cal.field_corners = Some(persisted.clone());
+            cal.validate().unwrap();
+        }
+
+        app.invoke_edit_field();
+        assert!(app.get_field_can_apply());
+        app.invoke_finish_field(true);
+        assert!(!app.get_field_editing());
+        assert_eq!(
+            state.borrow().calibration.as_ref().unwrap().field_corners,
+            Some(persisted)
+        );
     }
 }

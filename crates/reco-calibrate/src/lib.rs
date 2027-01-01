@@ -52,3 +52,33 @@ pub fn calibrate(
 ) -> Result<CalibrationResult, CalibrateError> {
     direct::calibrate(frames, profiles, field_corners, interrupted)
 }
+
+/// Refine an existing validated two-camera [`Calibration`](reco_core::calibration::Calibration)
+/// using field-corner constraints, skipping coarse overlap discovery.
+///
+/// Requires `1..=16` synchronized stereo `frames` so the returned [`CalibrationResult`] always
+/// carries real overlap verification evidence (use [`level_framing_from_field_corners`] for
+/// framing-only updates without frames or on non-stereo projections). When `refine_optics`
+/// enables at least one camera and `field_corners` has at least one eligible on-sensor
+/// geometric residual, runs fine seam-locked photometric+geometric refinement on the fitting
+/// pair and verifies remaining held-out pairs; otherwise leaves lenses and rig rotations
+/// untouched, applies closed-form leveling, `framing_override`, and optional `field_corners`
+/// persistence (when `field_corners.is_full_field` is `true`), and verifies alignment across
+/// all supplied pairs.
+pub fn refine_with_field_corners(
+    existing: &reco_core::calibration::Calibration,
+    frames: &[(LumaFrame, LumaFrame)],
+    field_corners: &FieldCornerConstraints,
+    refine_optics: [bool; 2],
+    framing_override: FramingOverride,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> Result<CalibrationResult, CalibrateError> {
+    direct::refine_with_field_corners(
+        existing,
+        frames,
+        field_corners,
+        refine_optics,
+        framing_override,
+        interrupted,
+    )
+}

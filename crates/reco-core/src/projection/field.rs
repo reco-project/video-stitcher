@@ -4,7 +4,7 @@
 
 use nalgebra::{Matrix4, Perspective3, Vector3, Vector4};
 
-use super::{PreparedInput, SourceMapError, SourcePoint};
+use super::{PreparedInput, RigPoint, SourceMapError, SourcePoint};
 use crate::calibration::{Calibration, CalibrationError};
 use crate::geometry::{FAR_PLANE, NEAR_PLANE, RenderPose, view_matrix};
 use crate::render::viewport::ViewportSize;
@@ -59,6 +59,35 @@ impl Calibration {
         PreparedInput::new(self).pick_source(ray_w)
     }
 
+    /// Pick a rig-space anchor at a normalized top-left-origin viewport point.
+    ///
+    /// Returns [`RigPoint::Source`] when hitting visible camera texture, or
+    /// [`RigPoint::Ray`] in rig space (invariant to [`crate::calibration::Framing`])
+    /// when clicking uncovered canvas area. Invalid viewport coordinates or poses
+    /// return `None`. The calibration must be validated.
+    pub fn pick_rig_point(
+        &self,
+        size: &ViewportSize,
+        pose: RenderPose,
+        point: [f64; 2],
+    ) -> Option<RigPoint> {
+        if !valid_point(point) || projection(self, size, pose).is_none() {
+            return None;
+        }
+        let ndc = [2.0 * point[0] - 1.0, 1.0 - 2.0 * point[1]];
+        let aspect = f64::from(size.aspect_ratio());
+        let ray_w = crate::projection::SphericalMap::Perspective(pose).ndc_to_ray(ndc, aspect)?;
+        if let Some(source) = PreparedInput::new(self).pick_source(ray_w) {
+            return Some(RigPoint::Source(source));
+        }
+        let ray_rig = super::camera_rig::framing_world_to_rig(&self.framing) * ray_w;
+        if !ray_rig.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let unit = ray_rig.try_normalize(1e-12)?;
+        Some(RigPoint::Ray([unit.x, unit.y, unit.z]))
+    }
+
     /// Project a raw-source observation into a perspective viewport, independently of the field editor.
     ///
     /// Returns `None` behind the viewer; finite coordinates outside `[0,1]` remain outside rather than snapping to an edge. This locates an observation, not a guarantee it wins the seam blend. The calibration must be validated.
@@ -68,21 +97,36 @@ impl Calibration {
         size: &ViewportSize,
         pose: RenderPose,
     ) -> Result<Option<[f64; 2]>, SourceMapError> {
-        if !valid_point(point.position) {
-            return Err(SourceMapError::InvalidPoint);
+        self.project_rig_point(RigPoint::Source(point), size, pose)
+    }
+
+    /// Project a [`RigPoint`] (in-sensor observation or off-texture rig ray) into a perspective viewport.
+    ///
+    /// Returns `None` behind the viewer; finite coordinates outside `[0, 1]` remain outside rather
+    /// than snapping to an edge. The calibration must be validated.
+    pub fn project_rig_point(
+        &self,
+        point: RigPoint,
+        size: &ViewportSize,
+        pose: RenderPose,
+    ) -> Result<Option<[f64; 2]>, SourceMapError> {
+        let ray_rig = self.unproject_rig_point_rig(point)?;
+        let ray_world =
+            super::camera_rig::framing_world_to_rig(&self.framing).transpose() * ray_rig;
+        if !ray_world.iter().all(|v| v.is_finite()) {
+            return Err(SourceMapError::NoDirection);
         }
-        if point.camera >= self.projection.camera_count() || point.camera >= self.lenses.len() {
-            return Err(SourceMapError::InvalidCamera);
-        }
-        let ray = PreparedInput::new(self)
-            .uv_to_ray(point.camera, point.position)
-            .ok_or(SourceMapError::NoDirection)?;
-        Ok(projection(self, size, pose).and_then(|matrix| project_ray(&matrix, &ray)))
+        Ok(projection(self, size, pose).and_then(|matrix| project_ray(&matrix, &ray_world)))
     }
 
     /// Prepare the document's tracking boundary for allocation-free source-point tests.
     ///
-    /// Rebuild after changing corners, optics, projection, framing or blending. `None` means no region. Four supported, distinct observations may be supplied in any order; all four must be vertices of a nondegenerate convex region. Corners need not share the hemisphere centered on their mean ray. The document's observation order is preserved.
+    /// Rebuild after changing corners, optics, projection, framing or blending. `None` means no
+    /// region. Corners must be in canonical `[far_left, far_right, near_right, near_left]` cyclic
+    /// order and form a strictly convex spherical quadrilateral on `S²` (supporting `> 180°`
+    /// horizontal spans, inverted mounts, and mixed in-sensor / off-texture [`RigPoint`] anchors).
+    /// Any optional `far_mid` / `near_mid` points must unproject inside the lens domain and stay
+    /// distinct from their touchline endpoints.
     pub fn field_boundary(&self) -> Result<Option<FieldBoundary>, CalibrationError> {
         let Some(field) = &self.field_corners else {
             return Ok(None);
@@ -91,50 +135,156 @@ impl Calibration {
         if self.lenses.len() != self.projection.camera_count() {
             return Err(invalid("lens count does not match the projection"));
         }
-        let input = PreparedInput::new(self);
-        let mut rays = [Vector3::zeros(); 4];
-        for (ray, point) in rays.iter_mut().zip(field.corners) {
-            if !valid_point(point.position) {
-                return Err(invalid("corners must be within their source images"));
-            }
-            *ray = input
-                .uv_to_ray(point.camera, point.position)
-                .ok_or_else(|| invalid("corner has no supported source ray"))?;
+        let r_rig_to_world = super::camera_rig::framing_world_to_rig(&self.framing).transpose();
+        if !r_rig_to_world.iter().all(|v| v.is_finite()) {
+            return Err(invalid("framing must be finite"));
         }
-        let center = rays
-            .iter()
-            .copied()
-            .sum::<Vector3<f64>>()
-            .try_normalize(1e-9)
-            .ok_or_else(|| invalid("corners do not enclose a finite region"))?;
-        // Four observations have only three distinct cycles up to rotation and
-        // reversal. Test supporting great-circle edges directly, without a
-        // perspective chart that would exclude wide fields. Every observation
-        // must remain a vertex; never turn an interior point into a triangle.
-        let (rays, normals) = [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3]]
-            .into_iter()
-            .find_map(|order| {
-                let ordered = order.map(|i| rays[i]);
-                let mut normals = [Vector3::zeros(); 4];
-                for i in 0..4 {
-                    let mut normal = ordered[i]
-                        .cross(&ordered[(i + 1) % 4])
-                        .try_normalize(1e-9)?;
-                    if normal.dot(&center) < 0.0 {
-                        normal = -normal;
-                    }
-                    if (2..4).any(|offset| normal.dot(&ordered[(i + offset) % 4]) <= 1e-8) {
-                        return None;
-                    }
-                    normals[i] = normal;
-                }
-                Some((ordered, normals))
-            })
-            .ok_or_else(|| invalid("select four distinct corners enclosing a convex region"))?;
+        let mut rig_rays = [Vector3::zeros(); 4];
+        for (ray, corner) in rig_rays.iter_mut().zip(field.corners) {
+            *ray = self
+                .unproject_rig_point_rig(corner)
+                .map_err(|e| invalid(&format!("corner has no supported ray: {e}")))?;
+        }
+        let world_rays = rig_rays.map(|r| r_rig_to_world * r);
+        // Canonical [far_left, far_right, near_right, near_left] cyclic order: every directed
+        // edge normal `r[i] x r[(i+1)%4]` points strictly inward on `S²` for both opposite
+        // vertices, working past 180° behind the camera and on inverted mounts.
+        let mut normals = [Vector3::zeros(); 4];
+        for i in 0..4 {
+            let edge_normal = world_rays[i]
+                .cross(&world_rays[(i + 1) % 4])
+                .try_normalize(1e-9)
+                .ok_or_else(|| invalid("field corners are collinear or duplicated"))?;
+            if edge_normal.dot(&world_rays[(i + 2) % 4]) <= 1e-6
+                || edge_normal.dot(&world_rays[(i + 3) % 4]) <= 1e-6
+            {
+                return Err(invalid(
+                    "corners must form a convex region ordered [far_left, far_right, near_right, near_left]",
+                ));
+            }
+            normals[i] = edge_normal;
+        }
+        const MIN_MIDPOINT_RAY_SEP: f64 = 1e-3;
+        if let Some(far_mid) = field.far_mid {
+            let p_fm = self
+                .unproject_source_ray_rig(far_mid)
+                .map_err(|e| invalid(&format!("far_mid: {e}")))?;
+            if (p_fm - rig_rays[0]).norm() < MIN_MIDPOINT_RAY_SEP
+                || (p_fm - rig_rays[1]).norm() < MIN_MIDPOINT_RAY_SEP
+            {
+                return Err(invalid(
+                    "far_mid must be distinct from the far touchline corners",
+                ));
+            }
+        }
+        if let Some(near_mid) = field.near_mid {
+            let p_nm = self
+                .unproject_source_ray_rig(near_mid)
+                .map_err(|e| invalid(&format!("near_mid: {e}")))?;
+            if (p_nm - rig_rays[3]).norm() < MIN_MIDPOINT_RAY_SEP
+                || (p_nm - rig_rays[2]).norm() < MIN_MIDPOINT_RAY_SEP
+            {
+                return Err(invalid(
+                    "near_mid must be distinct from the near touchline corners",
+                ));
+            }
+        }
         Ok(Some(FieldBoundary {
-            input,
-            rays,
+            input: PreparedInput::new(self),
+            rays: world_rays,
             normals,
+        }))
+    }
+
+    /// Order four [`RigPoint`] anchors into canonical `[far_left, far_right, near_right, near_left]`
+    /// cyclic order when they form a strictly convex spherical quadrilateral on `S²`.
+    ///
+    /// Returns `None` if any point fails to unproject or the four rays do not enclose a
+    /// non-degenerate convex region.
+    pub fn canonicalize_field_corners(&self, corners: [RigPoint; 4]) -> Option<[RigPoint; 4]> {
+        if self.lenses.len() != self.projection.camera_count() {
+            return None;
+        }
+        let r_rig_to_world = super::camera_rig::framing_world_to_rig(&self.framing).transpose();
+        if !r_rig_to_world.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut world_rays = [Vector3::zeros(); 4];
+        for (dst, corner) in world_rays.iter_mut().zip(corners) {
+            *dst = r_rig_to_world * self.unproject_rig_point_rig(corner).ok()?;
+        }
+        // Exactly one of the 6 directed 4-cycles has strictly inward edge normals.
+        let (cycle, normals) = [
+            [0, 1, 2, 3],
+            [0, 3, 2, 1],
+            [0, 1, 3, 2],
+            [0, 2, 3, 1],
+            [0, 2, 1, 3],
+            [0, 3, 1, 2],
+        ]
+        .into_iter()
+        .find_map(|order| {
+            let ordered = order.map(|i| world_rays[i]);
+            let mut normals = [Vector3::zeros(); 4];
+            for i in 0..4 {
+                let n = ordered[i]
+                    .cross(&ordered[(i + 1) % 4])
+                    .try_normalize(1e-9)?;
+                if n.dot(&ordered[(i + 2) % 4]) <= 1e-6 || n.dot(&ordered[(i + 3) % 4]) <= 1e-6 {
+                    return None;
+                }
+                normals[i] = n;
+            }
+            Some((order, normals))
+        })?;
+        let ordered_rays = cycle.map(|i| world_rays[i]);
+        // Select the far touchline (`far_left -> far_right`) directly from the field plane:
+        // project each inward edge normal into the field plane and maximize `in_plane.z`
+        // (`e_i · +Z_world`, inward from the far touchline toward the camera). This avoids
+        // Euler/Rodrigues branch cuts and works under 0°/90°/180° roll, arbitrary downward
+        // tilt, behind-camera near corners, and off-center wide pitches.
+        let far_edge_from_plane = || -> Option<usize> {
+            let v02 = normals[0].cross(&normals[2]).try_normalize(1e-9)?;
+            let v13 = normals[1].cross(&normals[3]).try_normalize(1e-9)?;
+            let mut u = v02.cross(&v13).try_normalize(1e-9)?;
+            if ordered_rays.iter().all(|q| u.dot(q) > 1e-4) {
+                u = -u;
+            } else if !ordered_rays.iter().all(|q| u.dot(q) < -1e-4) {
+                return None;
+            }
+            // Guard against near-nadir / fronto-parallel vertical billboards (where `+Z_world`
+            // is nearly parallel to `u` and has no meaningful far-vs-near depth foreshortening);
+            // real ground planes up to ~70° tilt have `u.x.hypot(u.y) = cos(tilt) > 0.34`.
+            let center = ordered_rays
+                .iter()
+                .copied()
+                .sum::<Vector3<f64>>()
+                .try_normalize(1e-9);
+            if u.x.hypot(u.y) <= 0.34 || center.is_some_and(|c| u.dot(&c).abs() >= 0.985) {
+                return None;
+            }
+            let mut best = (0usize, f64::NEG_INFINITY);
+            for (i, n) in normals.iter().enumerate() {
+                let in_plane = (*n - u * n.dot(&u)).try_normalize(1e-9)?;
+                if in_plane.z > best.1 {
+                    best = (i, in_plane.z);
+                }
+            }
+            Some(best.0)
+        };
+        // Fall back to highest world-space elevation edge only when vanishing directions are
+        // degenerate/non-rectangular, straddle the horizon, or point straight nadir.
+        let best_start = far_edge_from_plane().unwrap_or_else(|| {
+            (0..4)
+                .max_by(|&a, &b| {
+                    let ya = ordered_rays[a].y + ordered_rays[(a + 1) % 4].y;
+                    let yb = ordered_rays[b].y + ordered_rays[(b + 1) % 4].y;
+                    ya.total_cmp(&yb)
+                })
+                .unwrap_or(0)
+        });
+        Some(std::array::from_fn(|k| {
+            corners[cycle[(best_start + k) % 4]]
         }))
     }
 }

@@ -243,11 +243,11 @@ fn trf_recovers_perturbed_rig_placement_on_synthetic_stage() {
 
 #[test]
 fn blind_field_corner_residuals_tighten_outer_wing_bow_without_hurting_overlap() {
-    use crate::field_corners::{FieldCornerConstraints, level_framing_from_field_corners};
+    use crate::field_corners::level_framing_from_field_corners;
     use nalgebra::Vector3;
     use reco_core::calibration::FieldCorners;
     use reco_core::projection::{
-        SourcePoint, camera_rig::NormalizedKb4, spherical_map::rodrigues_matrix,
+        RigPoint, SourcePoint, camera_rig::NormalizedKb4, spherical_map::rodrigues_matrix,
     };
 
     // Ground-truth tilted wide-angle rig with barrel distortion (k1 = -0.10) and outer-wing corners.
@@ -321,18 +321,16 @@ fn blind_field_corner_residuals_tighten_outer_wing_bow_without_hurting_overlap()
             position: optics.project_ray(ray_cam).expect("inside sensor"),
         }
     };
-    let constraints = FieldCornerConstraints {
-        corners: FieldCorners {
-            corners: [
-                project(0, -65.0, -42.0),
-                project(1, 65.0, -42.0),
-                project(1, 65.0, -14.0),
-                project(0, -65.0, -14.0),
-            ],
-        },
+    let field = FieldCorners {
+        corners: [
+            project(0, -65.0, -42.0),
+            project(1, 65.0, -42.0),
+            project(1, 65.0, -14.0),
+            project(0, -65.0, -14.0),
+        ]
+        .map(RigPoint::Source),
         far_mid: Some(project(1, 4.0, -42.0)),
         near_mid: None,
-        is_full_field: true,
     };
 
     // Start blind refinement with biased distortion (k1 = +0.08 instead of -0.10) and scaled fx.
@@ -342,7 +340,7 @@ fn blind_field_corner_residuals_tighten_outer_wing_bow_without_hurting_overlap()
         lens.fy *= 1.12;
         lens.distortion = [0.08, 0.0, 0.0, 0.0];
     }
-    let bow_before = level_framing_from_field_corners(&perturbed, &constraints)
+    let bow_before = level_framing_from_field_corners(&perturbed, &field)
         .unwrap()
         .far_mid_bow_rad
         .unwrap()
@@ -363,17 +361,17 @@ fn blind_field_corner_residuals_tighten_outer_wing_bow_without_hurting_overlap()
         .unwrap();
     let spec = SolveSpec::blind(&perturbed, [true, true]).unwrap();
     let sol = solve_native(
-        perturbed,
+        perturbed.clone(),
         vec![0.0; N],
         spec,
         &stage,
-        Some(&constraints),
+        Some(&field),
         &pool,
         &control,
     )
     .unwrap();
     assert!(sol.success, "status={}", sol.status);
-    let leveling = level_framing_from_field_corners(&sol.calibration, &constraints).unwrap();
+    let leveling = level_framing_from_field_corners(&sol.calibration, &field).unwrap();
     let bow_after = leveling.far_mid_bow_rad.unwrap().abs();
     assert!(
         bow_after < bow_before * 0.25,
@@ -387,4 +385,119 @@ fn blind_field_corner_residuals_tighten_outer_wing_bow_without_hurting_overlap()
     let (photo, lost) = photometric_soft_l1_cost(&stage, &sol.calibration, || Ok(())).unwrap();
     assert_eq!(lost, 0);
     assert!(photo < 0.02, "expected tight overlap fit, got {photo}");
+
+    // Off-texture near corners (RigPoint::Ray) + on-sensor far corners + far_mid still
+    // tighten the far-touchline bow from a coarse-aligned seed without letting extrapolated
+    // rays bias orthogonality.
+    let mut mixed_seed = truth.clone();
+    for lens in &mut mixed_seed.lenses {
+        lens.fx *= 1.04;
+        lens.fy *= 1.04;
+        lens.distortion = [-0.03, 0.0, 0.0, 0.0];
+    }
+    let mixed_field = FieldCorners {
+        corners: [
+            field.corners[0],
+            field.corners[1],
+            RigPoint::Ray([0.7, -0.3, -0.6]),
+            RigPoint::Ray([-0.7, -0.3, -0.6]),
+        ],
+        far_mid: field.far_mid,
+        near_mid: None,
+    };
+    let mixed_bow_before = solver_residuals(&mixed_seed, &mixed_field)
+        .unwrap()
+        .unwrap()[1]
+        .unwrap()
+        .abs();
+    assert!(
+        mixed_bow_before > 0.003,
+        "expected noticeable initial far-touchline bow, got {mixed_bow_before}"
+    );
+    let mixed_spec = SolveSpec::blind(&mixed_seed, [true, true]).unwrap();
+    let mixed_sol = solve_native(
+        mixed_seed.clone(),
+        vec![0.0; N],
+        mixed_spec,
+        &stage,
+        Some(&mixed_field),
+        &pool,
+        &control,
+    )
+    .unwrap();
+    assert!(mixed_sol.success, "status={}", mixed_sol.status);
+    let mixed_bow = solver_residuals(&mixed_sol.calibration, &mixed_field)
+        .unwrap()
+        .unwrap()[1]
+        .unwrap()
+        .abs();
+    assert!(
+        mixed_bow < mixed_bow_before * 0.25,
+        "expected off-texture-safe far_mid bow to drop sharply: {mixed_bow_before:.5} -> {mixed_bow:.5}"
+    );
+    let (mixed_photo, mixed_lost) =
+        photometric_soft_l1_cost(&stage, &mixed_sol.calibration, || Ok(())).unwrap();
+    assert_eq!(mixed_lost, 0);
+    assert!(
+        mixed_photo < 0.02,
+        "expected tight overlap fit, got {mixed_photo}"
+    );
+
+    // Off-texture corners with no eligible on-sensor midpoint (solver_residual_count == 0)
+    // skip field terms cleanly and produce the exact same result as `field_corners = None`.
+    let rays_only = FieldCorners {
+        corners: [
+            RigPoint::Ray([-0.5, -0.2, -0.8]),
+            RigPoint::Ray([0.5, -0.2, -0.8]),
+            RigPoint::Ray([0.7, -0.3, -0.6]),
+            RigPoint::Ray([-0.7, -0.3, -0.6]),
+        ],
+        far_mid: field.far_mid,
+        near_mid: None,
+    };
+    let sol_none = solve_native(
+        mixed_seed.clone(),
+        vec![0.0; N],
+        mixed_spec,
+        &stage,
+        None,
+        &pool,
+        &control,
+    )
+    .unwrap();
+    let sol_rays_only = solve_native(
+        mixed_seed.clone(),
+        vec![0.0; N],
+        mixed_spec,
+        &stage,
+        Some(&rays_only),
+        &pool,
+        &control,
+    )
+    .unwrap();
+    assert_eq!(sol_rays_only.calibration, sol_none.calibration);
+
+    // SuppliedTrim must remain strictly untouched by field-corner optical residuals.
+    let trim_spec = SolveSpec::supplied_trim(&mixed_seed).unwrap();
+    let trim_none = solve_native(
+        mixed_seed.clone(),
+        vec![0.0; N],
+        trim_spec,
+        &stage,
+        None,
+        &pool,
+        &control,
+    )
+    .unwrap();
+    let trim_with_fc = solve_native(
+        mixed_seed,
+        vec![0.0; N],
+        trim_spec,
+        &stage,
+        Some(&field),
+        &pool,
+        &control,
+    )
+    .unwrap();
+    assert_eq!(trim_with_fc.calibration, trim_none.calibration);
 }

@@ -56,7 +56,7 @@ fn corner_orders() -> Vec<[usize; 4]> {
 }
 
 #[test]
-fn all_corner_orders_preserve_membership_outline_and_source_observations() {
+fn canonical_order_and_cyclic_shifts_work_while_reversed_and_bowtie_reject() {
     for mut cal in calibrations() {
         let pose = region(&mut cal);
         let original = cal.field_corners.as_ref().unwrap().corners;
@@ -64,7 +64,20 @@ fn all_corner_orders_preserve_membership_outline_and_source_observations() {
         let outline = baseline.outline(&cal, &SIZE, pose);
         for order in corner_orders() {
             let corners = order.map(|i| original[i]);
-            cal.field_corners = Some(FieldCorners { corners });
+            cal.field_corners = Some(FieldCorners::new(corners));
+            // Canonical cyclic order [0,1,2,3] and its 3 cyclic rotations preserve inward
+            // edge normals; reversed winding and crossed bowties are rejected.
+            let is_canonical_cycle = matches!(
+                order,
+                [0, 1, 2, 3] | [1, 2, 3, 0] | [2, 3, 0, 1] | [3, 0, 1, 2]
+            );
+            if !is_canonical_cycle {
+                assert!(
+                    cal.field_boundary().is_err(),
+                    "expected reject for {order:?}"
+                );
+                continue;
+            }
             cal.validate().unwrap();
             let boundary = cal.field_boundary().unwrap().unwrap();
             for y in 1..10 {
@@ -132,26 +145,28 @@ fn touchline_camera_accepts_wide_field_and_contains_ground_points() {
         rays.iter().any(|ray| ray.dot(&center) < 0.0),
         "exercise the removed hemisphere restriction"
     );
-    for order in corner_orders() {
-        let corners = order.map(|i| corners[i]);
-        cal.field_corners = Some(FieldCorners { corners });
-        cal.validate().unwrap();
-        let boundary = cal.field_boundary().unwrap().unwrap();
-        for corner in corners {
-            assert!(boundary.contains(corner));
-            assert!(boundary.owns(corner));
-        }
-        for x in [-60.0, -52.5, -50.0, -20.0, 0.0, 20.0, 50.0, 52.5, 60.0] {
-            for z in [-70.0, -67.0, -60.0, -10.0, -1.0, 1.0, 2.0, 5.0] {
-                let expected = (-52.5..=52.5).contains(&x) && (-67.0..=1.0).contains(&z);
-                assert_eq!(
-                    boundary.contains(source(x, z)),
-                    expected,
-                    "ground=({x},{z}), order={order:?}"
-                );
-            }
+    cal.field_corners = Some(FieldCorners::new(corners.map(RigPoint::Source)));
+    cal.validate().unwrap();
+    let boundary = cal.field_boundary().unwrap().unwrap();
+    for corner in corners {
+        assert!(boundary.contains(corner));
+        assert!(boundary.owns(corner));
+    }
+    for x in [-60.0, -52.5, -50.0, -20.0, 0.0, 20.0, 50.0, 52.5, 60.0] {
+        for z in [-70.0, -67.0, -60.0, -10.0, -1.0, 1.0, 2.0, 5.0] {
+            let expected = (-52.5..=52.5).contains(&x) && (-67.0..=1.0).contains(&z);
+            assert_eq!(
+                boundary.contains(source(x, z)),
+                expected,
+                "ground=({x},{z})"
+            );
         }
     }
+    // Reversed order on >180 deg wide field is rejected.
+    cal.field_corners = Some(FieldCorners::new(
+        [corners[0], corners[3], corners[2], corners[1]].map(RigPoint::Source),
+    ));
+    assert!(cal.field_boundary().is_err());
 }
 
 fn region(cal: &mut Calibration) -> RenderPose {
@@ -160,12 +175,14 @@ fn region(cal: &mut Calibration) -> RenderPose {
         pitch: 0.0,
         fov_degrees: 65.0,
     });
-    cal.field_corners = Some(FieldCorners {
-        corners: [[0.2, 0.25], [0.8, 0.25], [0.8, 0.75], [0.2, 0.75]].map(|p| {
-            cal.pick_source_point(&SIZE, pose, p)
-                .expect("supported corner")
+    cal.field_corners = Some(FieldCorners::new(
+        [[0.2, 0.25], [0.8, 0.25], [0.8, 0.75], [0.2, 0.75]].map(|p| {
+            RigPoint::Source(
+                cal.pick_source_point(&SIZE, pose, p)
+                    .expect("supported corner"),
+            )
         }),
-    });
+    ));
     cal.validate().unwrap();
     pose
 }
@@ -259,13 +276,16 @@ fn calibrated_membership_and_ownership_match_the_rendered_region() {
 }
 
 #[test]
-fn corners_are_source_attached_and_both_windings_work() {
+fn corners_are_source_attached_and_reversed_winding_is_rejected() {
     for mut cal in calibrations() {
         region(&mut cal);
         let original = cal.field_corners.clone();
-        let point = cal.field_corners.as_ref().unwrap().corners[0];
+        let point = cal.field_corners.as_ref().unwrap().corners[0]
+            .as_source()
+            .unwrap();
         cal.field_corners.as_mut().unwrap().corners.reverse();
-        assert!(cal.field_boundary().unwrap().unwrap().contains(point));
+        assert!(cal.field_boundary().is_err());
+        cal.field_corners.as_mut().unwrap().corners.reverse();
         cal.framing.roll += 0.25;
         cal.framing.tilt -= 0.13;
         let boundary = cal.field_boundary().unwrap().unwrap();
@@ -284,7 +304,6 @@ fn corners_are_source_attached_and_both_windings_work() {
                     .all(|v| v.is_finite() && (-1e-8..=1.0 + 1e-8).contains(v))
             );
         }
-        cal.field_corners.as_mut().unwrap().corners.reverse();
         assert_eq!(cal.field_corners, original);
         let restored: Calibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();
         restored.validate().unwrap();
@@ -297,21 +316,39 @@ fn bad_regions_never_turn_into_unfiltered_or_clamped_regions() {
     let mut cal = calibrations()[0].clone();
     let pose = region(&mut cal);
     let good = cal.field_corners.clone();
-    let interior = cal.pick_source_point(&SIZE, pose, [0.55, 0.55]).unwrap();
-    for case in 0..6 {
+    let interior = RigPoint::Source(cal.pick_source_point(&SIZE, pose, [0.55, 0.55]).unwrap());
+    for case in 0..8 {
         cal.field_corners = good.clone();
         let corners = &mut cal.field_corners.as_mut().unwrap().corners;
         match case {
             0 => corners[0] = interior,
             1 => corners[1] = corners[0],
-            2 => corners[0].position[0] = f64::NAN,
-            3 => corners[0].position[1] = -0.1,
-            4 => corners[0].camera = 2,
+            2 => {
+                if let RigPoint::Source(sp) = &mut corners[0] {
+                    sp.position[0] = f64::NAN;
+                }
+            }
+            3 => {
+                if let RigPoint::Source(sp) = &mut corners[0] {
+                    sp.position[1] = -0.1;
+                }
+            }
+            4 => {
+                if let RigPoint::Source(sp) = &mut corners[0] {
+                    sp.camera = 2;
+                }
+            }
+            5 => corners[0] = RigPoint::Ray([0.0, 0.0, 0.0]),
+            6 => corners[0] = RigPoint::Ray([f64::NAN, 0.0, -1.0]),
             _ => cal.lenses.clear(),
         }
         assert!(cal.field_boundary().is_err(), "case {case}");
     }
-    for raw in [r#"{"left":[],"right":[]}"#, r#"{"corners":[]}"#] {
+    for raw in [
+        r#"{"left":[],"right":[]}"#,
+        r#"{"corners":[]}"#,
+        r#"{"corners":[{"unknown":[0,0,-1]},{"ray":[0,0,-1]},{"ray":[0,0,-1]},{"ray":[0,0,-1]}]}"#,
+    ] {
         assert!(serde_json::from_str::<FieldCorners>(raw).is_err());
     }
 }
@@ -333,12 +370,12 @@ fn collinear_and_antipodal_selections_have_no_convex_quadrilateral() {
         [[0.0, 0.5], [1.0, 0.5], [0.3, 0.7], [0.7, 0.7]],
     ] {
         for order in corner_orders() {
-            cal.field_corners = Some(FieldCorners {
-                corners: order.map(|i| SourcePoint {
+            cal.field_corners = Some(FieldCorners::new(order.map(|i| {
+                RigPoint::Source(SourcePoint {
                     camera: 0,
                     position: positions[i],
-                }),
-            });
+                })
+            })));
             assert!(cal.field_boundary().is_err(), "{positions:?} {order:?}");
         }
     }
@@ -347,12 +384,14 @@ fn collinear_and_antipodal_selections_have_no_convex_quadrilateral() {
 #[test]
 fn a_straight_view_edge_is_not_replaced_by_a_raw_image_chord() {
     let mut cal = calibrations()[1].clone();
-    cal.field_corners = Some(FieldCorners {
-        corners: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]].map(|position| SourcePoint {
-            camera: 0,
-            position,
+    cal.field_corners = Some(FieldCorners::new(
+        [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]].map(|position| {
+            RigPoint::Source(SourcePoint {
+                camera: 0,
+                position,
+            })
         }),
-    });
+    ));
     let boundary = cal.field_boundary().unwrap().unwrap();
     assert!(
         boundary.contains(SourcePoint {
@@ -375,18 +414,20 @@ fn geometric_camera_ownership_does_not_inherit_render_depth_clipping() {
     let rig = cal.projection.camera_rig_mut().unwrap();
     rig.cameras[0].rotation = [0.0, -0.3, 0.0];
     rig.cameras[1].rotation = [0.0, 0.3, 0.0];
-    cal.field_corners = Some(FieldCorners {
-        corners: [
+    cal.field_corners = Some(FieldCorners::new(
+        [
             [0.499, 0.499],
             [0.501, 0.499],
             [0.501, 0.501],
             [0.499, 0.501],
         ]
-        .map(|position| SourcePoint {
-            camera: 0,
-            position,
+        .map(|position| {
+            RigPoint::Source(SourcePoint {
+                camera: 0,
+                position,
+            })
         }),
-    });
+    ));
     cal.validate().unwrap();
     let boundary = cal.field_boundary().unwrap().unwrap();
     let points = [0, 1].map(|camera| SourcePoint {
@@ -556,18 +597,20 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
     // both contain and own that point on camera 1.
     let [u, v] = picked.position;
     let d = 0.01;
-    cal.field_corners = Some(FieldCorners {
-        corners: [
+    cal.field_corners = Some(FieldCorners::new(
+        [
             [u - d, v - d],
             [u + d, v - d],
             [u + d, v + d],
             [u - d, v + d],
         ]
-        .map(|position| SourcePoint {
-            camera: 1,
-            position,
+        .map(|position| {
+            RigPoint::Source(SourcePoint {
+                camera: 1,
+                position,
+            })
         }),
-    });
+    ));
     cal.validate().unwrap();
     let boundary = cal.field_boundary().unwrap().unwrap();
     assert!(boundary.contains(picked));
@@ -600,8 +643,8 @@ fn wide_360_rig_owns_observations_beyond_180_degrees() {
     };
     let mut cal = Calibration::new(vec![lens; 4], rig, Framing::default());
     // Four corners around camera 1's center.
-    cal.field_corners = Some(FieldCorners {
-        corners: [
+    cal.field_corners = Some(FieldCorners::new(
+        [
             SourcePoint {
                 camera: 1,
                 position: [0.2, 0.2],
@@ -618,8 +661,9 @@ fn wide_360_rig_owns_observations_beyond_180_degrees() {
                 camera: 1,
                 position: [0.2, 0.8],
             },
-        ],
-    });
+        ]
+        .map(RigPoint::Source),
+    ));
     cal.validate().unwrap();
     let boundary = cal.field_boundary().unwrap().unwrap();
     // Every camera's optical center must be owned by that camera, including cameras
@@ -676,5 +720,175 @@ fn pick_source_point_returns_camera_local_uv_on_camera_rig() {
             (back[0] - target[0]).abs() < 1e-6 && (back[1] - target[1]).abs() < 1e-6,
             "stacked pick_source_point did not round-trip: target={target:?} picked={picked:?} back={back:?}"
         );
+    }
+}
+
+#[test]
+fn pick_and_project_rig_point_handles_off_texture_rays_and_framing_invariance() {
+    // Narrow vertical cylinder so bottom of viewport is uncovered black canvas.
+    let mut cal = Calibration::new(
+        vec![Lens::flat(3840, 2160)],
+        crate::projection::Cylinder::symmetric_deg(120.0, 20.0),
+        Framing {
+            yaw: 0.12,
+            tilt: 0.18,
+            roll: -0.07,
+        },
+    );
+    let pose = RenderPose {
+        yaw: 0.0,
+        pitch: -0.18,
+        fov_degrees: 90.0,
+    };
+    let on_tex = cal.pick_rig_point(&SIZE, pose, [0.5, 0.5]).unwrap();
+    assert!(matches!(on_tex, RigPoint::Source(_)));
+
+    // Far corners sit on texture; near corners sit below the 20° vertical cylinder -> RigPoint::Ray.
+    let off_fl = cal.pick_rig_point(&SIZE, pose, [0.25, 0.5]).unwrap();
+    let off_fr = cal.pick_rig_point(&SIZE, pose, [0.75, 0.5]).unwrap();
+    let off_nr = cal.pick_rig_point(&SIZE, pose, [0.85, 0.95]).unwrap();
+    let off_nl = cal.pick_rig_point(&SIZE, pose, [0.15, 0.95]).unwrap();
+    assert!(matches!(off_fl, RigPoint::Source(_)));
+    assert!(matches!(off_fr, RigPoint::Source(_)));
+    assert!(matches!(off_nr, RigPoint::Ray(_)));
+    assert!(matches!(off_nl, RigPoint::Ray(_)));
+
+    // Both Source and Ray round-trip cleanly through project_rig_point.
+    for (pt, expected) in [
+        (off_fl, [0.25, 0.5]),
+        (off_fr, [0.75, 0.5]),
+        (off_nr, [0.85, 0.95]),
+        (off_nl, [0.15, 0.95]),
+    ] {
+        let back = cal.project_rig_point(pt, &SIZE, pose).unwrap().unwrap();
+        assert!(
+            (back[0] - expected[0]).abs() < 1e-6 && (back[1] - expected[1]).abs() < 1e-6,
+            "pt={pt:?}, expected={expected:?}, got={back:?}"
+        );
+    }
+
+    // RigPoint::Ray is stored in rig space, so unproject_rig_point_rig is invariant to Framing.
+    let ray_before = cal.unproject_rig_point_rig(off_nr).unwrap();
+    cal.field_corners = Some(FieldCorners {
+        corners: [off_fl, off_fr, off_nr, off_nl],
+        far_mid: cal.pick_source_point(&SIZE, pose, [0.5, 0.5]),
+        near_mid: None,
+    });
+    cal.validate().unwrap();
+    let boundary = cal.field_boundary().unwrap().unwrap();
+    assert!(boundary.contains(cal.pick_source_point(&SIZE, pose, [0.5, 0.55]).unwrap()));
+    assert!(!boundary.contains(cal.pick_source_point(&SIZE, pose, [0.5, 0.45]).unwrap()));
+    assert_eq!(boundary.outline(&cal, &SIZE, pose).len(), 4);
+
+    cal.framing.tilt += 0.2;
+    cal.framing.roll -= 0.15;
+    cal.validate().unwrap();
+    let ray_after = cal.unproject_rig_point_rig(off_nr).unwrap();
+    assert!((ray_after - ray_before).norm() < 1e-12);
+
+    // JSON round-trip preserves mixed Source + Ray + far_mid.
+    let restored: Calibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(restored.field_corners, cal.field_corners);
+}
+
+#[test]
+fn field_boundary_validates_optional_touchline_midpoints() {
+    let mut cal = calibrations()[0].clone();
+    let pose = region(&mut cal);
+    let fl = cal.field_corners.as_ref().unwrap().corners[0]
+        .as_source()
+        .unwrap();
+    let nr = cal.field_corners.as_ref().unwrap().corners[2]
+        .as_source()
+        .unwrap();
+    let far_mid = cal.pick_source_point(&SIZE, pose, [0.5, 0.25]).unwrap();
+    let near_mid = cal.pick_source_point(&SIZE, pose, [0.5, 0.75]).unwrap();
+
+    // Valid far_mid and near_mid pass validation.
+    cal.field_corners.as_mut().unwrap().far_mid = Some(far_mid);
+    cal.field_corners.as_mut().unwrap().near_mid = Some(near_mid);
+    cal.validate().unwrap();
+
+    // Coincident with far endpoint -> rejected.
+    cal.field_corners.as_mut().unwrap().far_mid = Some(fl);
+    assert!(cal.field_boundary().is_err());
+    cal.field_corners.as_mut().unwrap().far_mid = Some(far_mid);
+
+    // Coincident with near endpoint -> rejected.
+    cal.field_corners.as_mut().unwrap().near_mid = Some(nr);
+    assert!(cal.field_boundary().is_err());
+
+    // Invalid camera or out-of-range midpoint -> rejected.
+    cal.field_corners.as_mut().unwrap().near_mid = Some(SourcePoint {
+        camera: 5,
+        position: [0.5, 0.5],
+    });
+    assert!(cal.field_boundary().is_err());
+    cal.field_corners.as_mut().unwrap().near_mid = Some(SourcePoint {
+        camera: 0,
+        position: [1.2, 0.5],
+    });
+    assert!(cal.field_boundary().is_err());
+}
+
+#[test]
+fn canonicalize_field_corners_handles_off_center_wide_pitch_and_tilted_rolled_framing() {
+    use crate::projection::spherical_map::rodrigues_matrix;
+
+    // Asymmetric wide pitch where the left goal line (x = -80) is farther from the camera
+    // than the right side of the far touchline (x = +25), and near corners sit behind the camera.
+    let ground = [
+        Vector3::new(-80.0, -2.0, -67.0).normalize(), // FL
+        Vector3::new(25.0, -2.0, -67.0).normalize(),  // FR
+        Vector3::new(25.0, -2.0, 1.0).normalize(),    // NR
+        Vector3::new(-80.0, -2.0, 1.0).normalize(),   // NL
+    ];
+
+    for (phys_tilt, phys_roll, cal_framing) in [
+        (0.0_f64, 0.0_f64, Framing::default()),
+        // Un-leveled calibration on a tilted + rolled rig.
+        (0.28, -0.14, Framing::default()),
+        // Partially leveled calibration with residual tilt + roll.
+        (
+            0.35,
+            0.18,
+            Framing {
+                yaw: 0.0,
+                tilt: 0.12,
+                roll: -0.05,
+            },
+        ),
+        // Uncorrected 180°-rolled inverted mount (`u = (0, -1, 0)`).
+        (0.0, std::f64::consts::PI, Framing::default()),
+        // Tilted 180°-rolled inverted mount (`Rx(30°) * Rz(180°)`).
+        (
+            30.0_f64.to_radians(),
+            std::f64::consts::PI,
+            Framing::default(),
+        ),
+    ] {
+        let cal = Calibration::new(
+            vec![Lens::flat(4096, 2048)],
+            crate::projection::Cylinder::symmetric_deg(360.0, 120.0),
+            cal_framing,
+        );
+        // R_world2rig = Rx(+tilt) * Rz(+roll)
+        let r_w2r =
+            rodrigues_matrix([phys_tilt, 0.0, 0.0]) * rodrigues_matrix([0.0, 0.0, phys_roll]);
+        let expected: [RigPoint; 4] = ground.map(|g| {
+            let r = r_w2r * g;
+            RigPoint::Ray([r.x, r.y, r.z])
+        });
+        for order in corner_orders() {
+            let permuted = order.map(|i| expected[i]);
+            let canonical = cal
+                .canonicalize_field_corners(permuted)
+                .expect("off-center wide pitch must canonicalize");
+            assert_eq!(
+                canonical, expected,
+                "phys_tilt={phys_tilt}, phys_roll={phys_roll}, framing={cal_framing:?}, order={order:?}"
+            );
+        }
     }
 }

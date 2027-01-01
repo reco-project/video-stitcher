@@ -58,12 +58,14 @@ fn loaded_detector_drives_tracking_and_roi_without_another_model_load() {
         Cylinder::default(),
         Framing::default(),
     );
-    cal.field_corners = Some(FieldCorners {
-        corners: [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| SourcePoint {
-            camera: 0,
-            position,
+    cal.field_corners = Some(FieldCorners::new(
+        [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| {
+            reco_core::projection::RigPoint::Source(SourcePoint {
+                camera: 0,
+                position,
+            })
         }),
-    });
+    ));
     let frame = [(
         0,
         DetectorFrame::Rgba {
