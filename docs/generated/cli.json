@@ -959,9 +959,32 @@
           "long": "--field-corners",
           "positional": false,
           "required": false,
-          "help": "Optional field corners for automatic rig leveling and blind optical refinement. Accepts either a JSON file path (`FieldCornerConstraints`) or four inline source-pixel coordinates ordered far_left;far_right;near_right;near_left (`cam:x,y;cam:x,y;cam:x,y;cam:x,y`)",
+          "help": "Optional field corners for automatic rig leveling and blind optical refinement. Accepts either a JSON file path (`FieldCorners`) or four inline source-pixel coordinates ordered far_left;far_right;near_right;near_left (`cam:x,y;cam:x,y;cam:x,y;cam:x,y`)",
           "defaults": [],
           "possible_values": []
+        },
+        {
+          "id": "refine",
+          "short": null,
+          "long": "--refine",
+          "positional": false,
+          "required": false,
+          "help": "Refine an existing calibration JSON using field corners, skipping audio/IMU sync and coarse overlap discovery. Uses `--field-corners` when supplied or the existing document's `field_corners`. Levels framing only unless `--refine-optics` is also set",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "refine_optics",
+          "short": null,
+          "long": "--refine-optics",
+          "positional": false,
+          "required": false,
+          "help": "Opt into seam-locked optical refinement during `--refine` whenever on-sensor field-corner residuals are active. Requires `--refine`",
+          "defaults": [],
+          "possible_values": [
+            "true",
+            "false"
+          ]
         },
         {
           "id": "field_far_mid",

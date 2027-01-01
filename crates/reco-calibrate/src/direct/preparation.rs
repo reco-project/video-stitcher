@@ -4,8 +4,7 @@ use super::kernel::{Pair, Stage, normalize, sample, validate_layout};
 use super::matching::Image;
 use super::solver::{Control, N, Solution, SolveSpec, photometric_soft_l1_cost, solve_native};
 use super::support::{balance_vertical_bands, select_patches};
-use crate::field_corners::FieldCornerConstraints;
-use reco_core::calibration::Calibration;
+use reco_core::calibration::{Calibration, FieldCorners};
 
 pub(crate) struct FitStages {
     pub(crate) stages: Vec<Solution>,
@@ -83,7 +82,7 @@ pub(crate) fn refine_cached(
     cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
     estimate_optics: [bool; 2],
-    field_corners: Option<&FieldCornerConstraints>,
+    field_corners: Option<&FieldCorners>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<FitStages, String> {
@@ -288,7 +287,7 @@ fn fit_pass(
     estimate_optics: [bool; 2],
     sigmas: &[f64],
     is_coarse: bool,
-    field_corners: Option<&FieldCornerConstraints>,
+    field_corners: Option<&FieldCorners>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<FitStages, String> {

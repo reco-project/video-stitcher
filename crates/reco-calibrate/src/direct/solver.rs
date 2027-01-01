@@ -15,13 +15,13 @@
 //! valid optical domain.
 
 use super::kernel::Stage;
-use crate::field_corners::{FieldCornerConstraints, solver_residual_count, solver_residuals};
+use crate::field_corners::{solver_residual_count, solver_residuals};
 use basin::{
     BoxConstraints, CostFunction, DenseMatrix, Executor, Jacobian, Residual, RobustLeastSquares,
     SoftL1Loss, TerminationReason, Trf,
 };
 use rayon::prelude::*;
-use reco_core::calibration::Calibration;
+use reco_core::calibration::{Calibration, FieldCorners};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -272,7 +272,7 @@ struct Model<'a> {
     pool: &'a rayon::ThreadPool,
     control: &'a Control<'a>,
     spec: SolveSpec,
-    field_corners: Option<&'a FieldCornerConstraints>,
+    field_corners: Option<&'a FieldCorners>,
     lower: Vec<f64>,
     upper: Vec<f64>,
     pincushion_baseline: [[f64; PINCUSHION_TERMS_PER_CAM]; 2],
@@ -287,7 +287,7 @@ impl<'a> Model<'a> {
         stage: &'a Stage,
         pool: &'a rayon::ThreadPool,
         spec: SolveSpec,
-        field_corners: Option<&'a FieldCornerConstraints>,
+        field_corners: Option<&'a FieldCorners>,
         control: &'a Control<'a>,
     ) -> Result<Self, String> {
         control.check()?;
@@ -358,7 +358,10 @@ impl<'a> Model<'a> {
     }
 
     fn has_field_corners(&self) -> bool {
-        self.spec.mode == PriorMode::Blind && self.field_corners.is_some()
+        self.spec.mode == PriorMode::Blind
+            && self
+                .field_corners
+                .is_some_and(|fc| solver_residual_count(fc) > 0)
     }
 
     fn regularizers_per_frame(&self) -> usize {
@@ -667,7 +670,7 @@ pub(crate) fn solve_native(
     mut x: Vec<f64>,
     spec: SolveSpec,
     stage: &Stage,
-    field_corners: Option<&FieldCornerConstraints>,
+    field_corners: Option<&FieldCorners>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<Solution, String> {

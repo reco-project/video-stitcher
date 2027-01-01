@@ -25,8 +25,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use reco_core::calibration::{FieldCorners, Lens};
-use reco_core::projection::SourcePoint;
+use reco_core::calibration::{Calibration, FieldCorners, Lens};
+use reco_core::projection::{RigPoint, SourcePoint};
 pub use reco_io::FileInput;
 use reco_io::ffmpeg::calibration_io::{self, CalibrationIoError, VideoProbe};
 
@@ -71,14 +71,43 @@ impl SourceCoord {
     }
 }
 
-/// Optional field-corner coordinates for [`calibrate_videos`].
+/// One corner anchor supplied to [`calibrate_videos`] or [`refine_video_with_field_corners`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CornerCoord {
+    /// Rig-space anchor ([`RigPoint::Source`] or off-texture [`RigPoint::Ray`]).
+    Rig(RigPoint),
+    /// Full-resolution source pixel `(camera, [x, y])` converted via `[(x + 0.5) / w, (y + 0.5) / h]`.
+    Pixel {
+        /// Camera index (`0` = left, `1` = right).
+        camera: usize,
+        /// Pixel coordinates `[x, y]` in `[0, width) x [0, height)`.
+        pixel: [f64; 2],
+    },
+}
+
+impl CornerCoord {
+    fn resolve(self, label: &str, source_dims: &[[u32; 2]]) -> Result<RigPoint, CalibrateError> {
+        match self {
+            Self::Rig(pt) => {
+                crate::field_corners::validate_rig_point(label, pt, source_dims.len())?;
+                Ok(pt)
+            }
+            Self::Pixel { camera, pixel } => {
+                crate::field_corners::pixel_to_source_point(label, camera, pixel, source_dims)
+                    .map(RigPoint::Source)
+            }
+        }
+    }
+}
+
+/// Optional field-corner coordinates for [`calibrate_videos`] and [`refine_video_with_field_corners`].
 ///
 /// Corners are ordered `[far_left, far_right, near_right, near_left]` around any
 /// visible axis-aligned rectangle on the field plane.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoFieldCorners {
     /// Four corners ordered `[far_left, far_right, near_right, near_left]`.
-    pub corners: [SourceCoord; 4],
+    pub corners: [CornerCoord; 4],
     /// Optional interior point along the far touchline (`far_left -> far_right`).
     pub far_mid: Option<SourceCoord>,
     /// Optional interior point along the near touchline (`near_left -> near_right`).
@@ -97,29 +126,54 @@ impl VideoFieldCorners {
             self.corners[3].resolve(names[3], source_dims)?,
         ];
         Ok(FieldCornerConstraints {
-            corners: FieldCorners { corners },
-            far_mid: self
-                .far_mid
-                .map(|c| c.resolve("far_mid", source_dims))
-                .transpose()?,
-            near_mid: self
-                .near_mid
-                .map(|c| c.resolve("near_mid", source_dims))
-                .transpose()?,
+            corners: FieldCorners {
+                corners,
+                far_mid: self
+                    .far_mid
+                    .map(|c| c.resolve("far_mid", source_dims))
+                    .transpose()?,
+                near_mid: self
+                    .near_mid
+                    .map(|c| c.resolve("near_mid", source_dims))
+                    .transpose()?,
+            },
             is_full_field: self.is_full_field,
         })
     }
 }
 
-impl From<FieldCornerConstraints> for VideoFieldCorners {
-    fn from(fc: FieldCornerConstraints) -> Self {
+impl From<FieldCorners> for VideoFieldCorners {
+    fn from(fc: FieldCorners) -> Self {
         Self {
-            corners: fc.corners.corners.map(SourceCoord::Normalized),
+            corners: fc.corners.map(CornerCoord::Rig),
             far_mid: fc.far_mid.map(SourceCoord::Normalized),
             near_mid: fc.near_mid.map(SourceCoord::Normalized),
-            is_full_field: fc.is_full_field,
+            is_full_field: true,
         }
     }
+}
+
+impl From<FieldCornerConstraints> for VideoFieldCorners {
+    fn from(fc: FieldCornerConstraints) -> Self {
+        let mut v = Self::from(fc.corners);
+        v.is_full_field = fc.is_full_field;
+        v
+    }
+}
+
+/// Options for [`refine_video_with_field_corners`].
+#[derive(Debug, Clone, Default)]
+pub struct RefineVideoOptions {
+    /// Sampling config for extracting synchronized stereo verification/refinement frames.
+    pub config: Option<CalibrationConfig>,
+    /// Per-camera opt-in for seam-locked optical refinement alongside field-corner residuals.
+    ///
+    /// Optical refinement runs only when at least one camera is enabled and `field_corners`
+    /// has at least one eligible on-sensor geometric residual; otherwise lenses and rig
+    /// rotations stay untouched while extracted frames verify alignment against the leveled rig.
+    pub refine_optics: [bool; 2],
+    /// Optional manual framing overrides applied after field-corner leveling.
+    pub framing_override: FramingOverride,
 }
 
 /// Options for [`calibrate_videos`]. Missing optics are estimated from footage.
@@ -727,6 +781,76 @@ fn resolve_audio_clock_for_rates(
     })
 }
 
+fn probe_video_pair(
+    left_video: &FileInput,
+    right_video: &FileInput,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<(VideoProbe, VideoProbe), CalibrateVideosError> {
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Probing,
+        "Probing left video metadata",
+    );
+    check_interrupted(interrupted)?;
+    let left_probe = calibration_io::probe_video(left_video)?;
+
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Probing,
+        "Probing right video metadata",
+    );
+    check_interrupted(interrupted)?;
+    let right_probe = calibration_io::probe_video(right_video)?;
+    Ok((left_probe, right_probe))
+}
+
+fn extract_luma_pairs(
+    left_probe: &VideoProbe,
+    right_probe: &VideoProbe,
+    left_indices: &[u64],
+    right_indices: &[u64],
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<Vec<(crate::LumaFrame, crate::LumaFrame)>, CalibrateVideosError> {
+    let left_frames = left_probe.extract_luma_frames(
+        left_indices,
+        crate::direct::ANALYSIS_SIDE,
+        |done, total| {
+            CalibrationProgress::emit(
+                on_progress,
+                CalibrationStep::ExtractingFrames,
+                format!("Extracting left camera frames ({done}/{total})"),
+            );
+        },
+    )?;
+    check_interrupted(interrupted)?;
+    let right_frames = right_probe.extract_luma_frames(
+        right_indices,
+        crate::direct::ANALYSIS_SIDE,
+        |done, total| {
+            CalibrationProgress::emit(
+                on_progress,
+                CalibrationStep::ExtractingFrames,
+                format!("Extracting right camera frames ({done}/{total})"),
+            );
+        },
+    )?;
+    let luma_from_image = |img: calibration_io::LumaImage| crate::LumaFrame {
+        y: img.y,
+        width: img.width,
+        height: img.height,
+        timestamp_us: img.timestamp_us,
+    };
+    Ok(left_frames
+        .into_iter()
+        .map(luma_from_image)
+        .zip(right_frames.into_iter().map(luma_from_image))
+        .collect())
+}
+
 /// Calibrate two single-file or multi-segment video inputs with a single function call.
 ///
 /// Handles the full workflow: per-segment video probing, optional supplied optics,
@@ -749,23 +873,8 @@ pub fn calibrate_videos(
             .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
     }
 
-    check_interrupted(interrupted)?;
-    CalibrationProgress::emit(
-        on_progress,
-        CalibrationStep::Probing,
-        "Probing left video metadata",
-    );
-    check_interrupted(interrupted)?;
-    let left_probe = calibration_io::probe_video(left_video)?;
-
-    check_interrupted(interrupted)?;
-    CalibrationProgress::emit(
-        on_progress,
-        CalibrationStep::Probing,
-        "Probing right video metadata",
-    );
-    check_interrupted(interrupted)?;
-    let right_probe = calibration_io::probe_video(right_video)?;
+    let (left_probe, right_probe) =
+        probe_video_pair(left_video, right_video, on_progress, interrupted)?;
     let left_info = VideoInfo::from_probe(&left_probe);
     let right_info = VideoInfo::from_probe(&right_probe);
 
@@ -856,40 +965,14 @@ pub fn calibrate_videos(
         pipeline.sync_drift_ppm(),
     );
 
-    let left_frames = left_probe.extract_luma_frames(
+    let frame_pairs = extract_luma_pairs(
+        &left_probe,
+        &right_probe,
         &left_indices,
-        crate::direct::ANALYSIS_SIDE,
-        |done, total| {
-            CalibrationProgress::emit(
-                on_progress,
-                CalibrationStep::ExtractingFrames,
-                format!("Extracting left camera frames ({done}/{total})"),
-            );
-        },
-    )?;
-    check_interrupted(interrupted)?;
-    let right_frames = right_probe.extract_luma_frames(
         &right_indices,
-        crate::direct::ANALYSIS_SIDE,
-        |done, total| {
-            CalibrationProgress::emit(
-                on_progress,
-                CalibrationStep::ExtractingFrames,
-                format!("Extracting right camera frames ({done}/{total})"),
-            );
-        },
+        on_progress,
+        interrupted,
     )?;
-    let luma_from_image = |img: calibration_io::LumaImage| crate::LumaFrame {
-        y: img.y,
-        width: img.width,
-        height: img.height,
-        timestamp_us: img.timestamp_us,
-    };
-    let frame_pairs: Vec<_> = left_frames
-        .into_iter()
-        .map(luma_from_image)
-        .zip(right_frames.into_iter().map(luma_from_image))
-        .collect();
 
     check_interrupted(interrupted)?;
     CalibrationProgress::emit(
@@ -912,6 +995,119 @@ pub fn calibrate_videos(
     rescale_calibration_to_sources(&mut result.calibration, analysis_dims, source_dims)
         .map_err(|e| CalibrateVideosError::Calibrate(CalibrateError::Alignment(e)))?;
     Ok(result)
+}
+
+/// Refine an existing validated two-camera [`Calibration`] with field-corner constraints on stereo videos.
+///
+/// Reuses the existing calibration's `sync_offset_us` and `sync_drift_ppm` (skipping audio/IMU
+/// synchronization, coarse overlap discovery, and coarse TRF fitting). Extracts synchronized
+/// frame pairs both to refine optics when `options.refine_optics` is enabled with active
+/// on-sensor residuals and to produce real independent overlap verification evidence in the
+/// returned [`CalibrationResult`].
+pub fn refine_video_with_field_corners(
+    existing: &Calibration,
+    left_video: &FileInput,
+    right_video: &FileInput,
+    field_corners: &VideoFieldCorners,
+    options: RefineVideoOptions,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<CalibrationResult, CalibrateVideosError> {
+    reco_io::init();
+
+    let config = options.config.unwrap_or_default();
+    config.validate()?;
+    options.framing_override.validate()?;
+    existing
+        .validate()
+        .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
+    if existing.lenses.len() != 2
+        || existing
+            .projection
+            .camera_rig()
+            .is_none_or(|r| r.cameras.len() != 2)
+    {
+        return Err(CalibrateVideosError::Calibrate(
+            CalibrateError::InvalidConfig(
+                "field-corner refinement requires a two-camera CameraRig calibration; \
+                 use level_framing_from_field_corners for framing-only or non-stereo updates"
+                    .into(),
+            ),
+        ));
+    }
+    let (left_probe, right_probe) =
+        probe_video_pair(left_video, right_video, on_progress, interrupted)?;
+
+    let source_dims = [
+        [left_probe.width, left_probe.height],
+        [right_probe.width, right_probe.height],
+    ];
+    let resolved = field_corners.resolve(&source_dims)?;
+
+    let sync = existing
+        .frame_sync()
+        .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
+    let schedule = reco_core::calibration::PairingSchedule::new(
+        &[left_probe.fps_rational, right_probe.fps_rational],
+        sync,
+    )
+    .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
+    let total = schedule.aligned_frame_count(&[left_probe.total_frames, right_probe.total_frames]);
+    let output_fps = schedule.output_fps().unwrap_or(left_probe.fps);
+    let base_indices = crate::sampling::select_frame_indices(
+        total,
+        output_fps,
+        config.num_frames,
+        config.skip_start_secs,
+        config.skip_end_secs,
+    );
+    let (left_indices, right_indices): (Vec<u64>, Vec<u64>) = base_indices
+        .into_iter()
+        .filter_map(|index| {
+            Some((
+                schedule.camera_frame(0, index)?,
+                schedule.camera_frame(1, index)?,
+            ))
+        })
+        .unzip();
+    if left_indices.is_empty() {
+        return Err(CalibrateVideosError::NoFrames);
+    }
+
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::ExtractingFrames,
+        format!("Extracting {} frame pairs", left_indices.len()),
+    );
+    check_interrupted(interrupted)?;
+    let frame_pairs = extract_luma_pairs(
+        &left_probe,
+        &right_probe,
+        &left_indices,
+        &right_indices,
+        on_progress,
+        interrupted,
+    )?;
+
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Optimizing,
+        "Refining calibration with field-corner constraints",
+    );
+    match crate::direct::refine_with_field_corners_with_progress(
+        existing,
+        &frame_pairs,
+        &resolved,
+        options.refine_optics,
+        options.framing_override,
+        interrupted,
+        &mut |detail| CalibrationProgress::emit(on_progress, CalibrationStep::Optimizing, detail),
+    ) {
+        Ok(result) => Ok(result),
+        Err(_) if interrupted.load(Ordering::Relaxed) => Err(CalibrateVideosError::Cancelled),
+        Err(err) => Err(CalibrateVideosError::Calibrate(err)),
+    }
 }
 
 /// Target calibration lens dimensions for a probed video stream.

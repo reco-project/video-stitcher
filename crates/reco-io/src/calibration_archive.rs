@@ -311,14 +311,14 @@ mod tests {
         v1.framing.roll = 0.01;
         v1.sync_offset_us = -400_000;
         v1.sync_drift_ppm = -37.7;
-        v1.field_corners = Some(FieldCorners {
-            corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
-                |position| SourcePoint {
+        v1.field_corners = Some(FieldCorners::new(
+            [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(|position| {
+                reco_core::projection::RigPoint::Source(SourcePoint {
                     camera: 0,
                     position,
-                },
-            ),
-        });
+                })
+            }),
+        ));
         let m1 = meta(
             "2026-05-01T10:00:00Z",
             Some("lens-a"),

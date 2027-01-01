@@ -375,14 +375,14 @@ fn inputs_follow_calibration_without_duplicating_mono_frames() {
 fn region_apply_is_unsaved_even_without_a_writable_path() {
     slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
     let app = RecoApp::new().unwrap();
-    let roi = reco_core::calibration::FieldCorners {
-        corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
-            reco_core::projection::SourcePoint {
+    let roi = reco_core::calibration::FieldCorners::new(
+        [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
+            reco_core::projection::RigPoint::Source(reco_core::projection::SourcePoint {
                 camera: 0,
                 position,
-            }
+            })
         }),
-    };
+    );
     for path in [None, Some(std::env::temp_dir())] {
         let mut state = AppState::new(Default::default());
         state.calibration = Some(calibration());
@@ -466,14 +466,14 @@ fn region_changes_persist_only_when_explicitly_saved() {
     state.calibration = Some(calibration());
     state.calibration_path = Some(path.clone());
     app.set_lens_dirty(true);
-    let roi = reco_core::calibration::FieldCorners {
-        corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
-            reco_core::projection::SourcePoint {
+    let roi = reco_core::calibration::FieldCorners::new(
+        [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
+            reco_core::projection::RigPoint::Source(reco_core::projection::SourcePoint {
                 camera: 0,
                 position,
-            }
+            })
         }),
-    };
+    );
     assert!(state.edit_calibration(&app, |cal| cal.field_corners = Some(roi.clone())));
     assert!(app.get_cal_dirty());
     assert!(app.get_lens_dirty());

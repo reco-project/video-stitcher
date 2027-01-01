@@ -3,7 +3,7 @@
 use reco_autocam::{RoiAnchor, RoiFilter};
 use reco_core::calibration::{Calibration, FieldCorners, Framing, Lens};
 use reco_core::detect::detector::Detection;
-use reco_core::projection::{Cylinder, SourcePoint};
+use reco_core::projection::{Cylinder, RigPoint, SourcePoint};
 
 fn calibration() -> Calibration {
     let mut cal = Calibration::new(
@@ -15,12 +15,14 @@ fn calibration() -> Calibration {
             roll: 0.0,
         },
     );
-    cal.field_corners = Some(FieldCorners {
-        corners: [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| SourcePoint {
-            camera: 0,
-            position,
+    cal.field_corners = Some(FieldCorners::new(
+        [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| {
+            RigPoint::Source(SourcePoint {
+                camera: 0,
+                position,
+            })
         }),
-    });
+    ));
     cal.validate().unwrap();
     cal
 }
@@ -81,7 +83,9 @@ fn accepted_document_changes_replace_cached_geometry_and_none_disables_policy() 
     policy.retain(&cal, &mut boxes).unwrap();
     assert_eq!(boxes.len(), 1);
     for corner in &mut cal.field_corners.as_mut().unwrap().corners {
-        corner.position[1] *= 0.5;
+        if let RigPoint::Source(sp) = corner {
+            sp.position[1] *= 0.5;
+        }
     }
     policy.retain(&cal, &mut boxes).unwrap();
     assert!(boxes.is_empty());
@@ -103,9 +107,14 @@ fn malformed_regions_error_and_unsupported_observations_are_rejected() {
     assert_eq!(boxes.len(), 1);
     let corners = &mut cal.field_corners.as_mut().unwrap().corners;
     corners.swap(1, 2);
-    policy.retain(&cal, &mut boxes).unwrap();
-    assert_eq!(boxes.len(), 1);
+    assert!(policy.retain(&cal, &mut boxes).is_err());
+    assert_eq!(
+        boxes.len(),
+        1,
+        "bowtie failure does not partially mutate the batch"
+    );
     let corners = &mut cal.field_corners.as_mut().unwrap().corners;
+    corners.swap(1, 2);
     corners[1] = corners[0];
     assert!(policy.retain(&cal, &mut boxes).is_err());
     assert_eq!(

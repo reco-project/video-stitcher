@@ -2,8 +2,11 @@
 
 use anyhow::Context;
 use reco_calibrate::{
-    CalibrationConfig, FieldCornerConstraints, FramingOverride,
-    video::{CalibrateVideosOptions, FileInput, SourceCoord, VideoFieldCorners, calibrate_videos},
+    CalibrationConfig, FramingOverride,
+    video::{
+        CalibrateVideosOptions, CornerCoord, FileInput, RefineVideoOptions, SourceCoord,
+        VideoFieldCorners, calibrate_videos, refine_video_with_field_corners,
+    },
 };
 use std::{path::Path, str::FromStr, sync::atomic::AtomicBool};
 
@@ -54,10 +57,25 @@ pub(crate) struct Args {
     skip_end: f64,
 
     /// Optional field corners for automatic rig leveling and blind optical refinement.
-    /// Accepts either a JSON file path (`FieldCornerConstraints`) or four inline source-pixel
+    /// Accepts either a JSON file path (`FieldCorners`) or four inline source-pixel
     /// coordinates ordered far_left;far_right;near_right;near_left (`cam:x,y;cam:x,y;cam:x,y;cam:x,y`).
     #[arg(long)]
     field_corners: Option<String>,
+
+    /// Refine an existing calibration JSON using field corners, skipping audio/IMU sync
+    /// and coarse overlap discovery. Uses `--field-corners` when supplied or the existing
+    /// document's `field_corners`. Levels framing only unless `--refine-optics` is also set.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["left_profile", "right_profile", "sync_offset_ms"]
+    )]
+    refine: Option<String>,
+
+    /// Opt into seam-locked optical refinement during `--refine` whenever on-sensor
+    /// field-corner residuals are active. Requires `--refine`.
+    #[arg(long, requires = "refine")]
+    refine_optics: bool,
 
     /// Optional interior point on the far touchline (`cam:x,y` in source pixels) to tighten
     /// blind outer-wing focal length and radial distortion. Requires `--field-corners`.
@@ -113,6 +131,9 @@ impl Args {
         if let Some(ref p) = self.right_profile {
             protected.push_literal(p);
         }
+        if let Some(ref p) = self.refine {
+            protected.push_literal(p);
+        }
         if let Some(ref spec) = self.field_corners
             && !is_inline_field_corners(spec)
         {
@@ -129,7 +150,7 @@ pub(crate) fn review_report_path(output: &Path) -> std::path::PathBuf {
 }
 
 /// Parse a single `cam:x,y` source-pixel coordinate (e.g. `0:120.5,400`).
-fn parse_pixel_coord(raw: &str) -> anyhow::Result<SourceCoord> {
+fn parse_pixel_parts(raw: &str) -> anyhow::Result<(usize, [f64; 2])> {
     let trimmed = raw.trim();
     let (cam_str, xy_str) = trimmed.split_once(':').ok_or_else(|| {
         anyhow::anyhow!(
@@ -153,10 +174,17 @@ fn parse_pixel_coord(raw: &str) -> anyhow::Result<SourceCoord> {
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         anyhow::bail!("pixel coordinates in '{trimmed}' must be finite and non-negative");
     }
-    Ok(SourceCoord::Pixel {
-        camera,
-        pixel: [x, y],
-    })
+    Ok((camera, [x, y]))
+}
+
+fn parse_pixel_coord(raw: &str) -> anyhow::Result<SourceCoord> {
+    let (camera, pixel) = parse_pixel_parts(raw)?;
+    Ok(SourceCoord::Pixel { camera, pixel })
+}
+
+fn parse_corner_pixel_coord(raw: &str) -> anyhow::Result<CornerCoord> {
+    let (camera, pixel) = parse_pixel_parts(raw)?;
+    Ok(CornerCoord::Pixel { camera, pixel })
 }
 
 /// Classify `--field-corners` as inline coordinates vs. a JSON file path.
@@ -186,10 +214,10 @@ fn parse_field_corners(
         }
         VideoFieldCorners {
             corners: [
-                parse_pixel_coord(parts[0])?,
-                parse_pixel_coord(parts[1])?,
-                parse_pixel_coord(parts[2])?,
-                parse_pixel_coord(parts[3])?,
+                parse_corner_pixel_coord(parts[0])?,
+                parse_corner_pixel_coord(parts[1])?,
+                parse_corner_pixel_coord(parts[2])?,
+                parse_corner_pixel_coord(parts[3])?,
             ],
             far_mid: None,
             near_mid: None,
@@ -198,7 +226,7 @@ fn parse_field_corners(
     } else {
         let json = std::fs::read_to_string(Path::new(spec))
             .map_err(|e| anyhow::anyhow!("cannot read --field-corners file '{spec}': {e}"))?;
-        let parsed: FieldCornerConstraints = serde_json::from_str(&json)
+        let parsed: reco_core::calibration::FieldCorners = serde_json::from_str(&json)
             .map_err(|e| anyhow::anyhow!("invalid --field-corners JSON '{spec}': {e}"))?;
         let mut v = VideoFieldCorners::from(parsed);
         if partial_field {
@@ -290,34 +318,64 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
         args.partial_field,
     )?;
     let framing_override = parse_framing_override(&args)?;
-    let result = calibrate_videos(
-        &left,
-        &right,
-        CalibrateVideosOptions {
-            left_params: load(args.left_profile.as_deref())?,
-            right_params: load(args.right_profile.as_deref())?,
-            config: Some(CalibrationConfig {
-                num_frames: args.frames,
-                skip_start_secs: args.skip_start,
-                skip_end_secs: args.skip_end,
-            }),
-            sync_offset_us: args.sync_offset_us,
-            field_corners,
-            framing_override,
-        },
-        &mut |progress| eprintln!("[{}] {}", progress.step, progress.detail),
-        interrupted,
-    )
-    .map_err(|error| match error {
-        reco_calibrate::video::CalibrateVideosError::TimingRequired => anyhow::anyhow!(
-            "Could not determine synchronization from IMU or audio. Rerun with --sync-offset-ms <ms> (positive skips right leading media, negative skips left). Use 0 if the videos are synchronized."
-        ),
-        other => other.into(),
-    })?;
-    let metadata = reco_io::calibration_archive::metadata_now(
-        lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
-        source_footage_names(&left, &right),
-    );
+    let config = CalibrationConfig {
+        num_frames: args.frames,
+        skip_start_secs: args.skip_start,
+        skip_end_secs: args.skip_end,
+    };
+    let (result, profile_id) = if let Some(refine_path) = args.refine.as_deref() {
+        let existing = reco_core::calibration::Calibration::from_file(Path::new(refine_path))
+            .with_context(|| format!("failed to load --refine calibration '{refine_path}'"))?;
+        let fc = field_corners
+            .or_else(|| existing.field_corners.clone().map(VideoFieldCorners::from))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--refine requires --field-corners or an existing calibration with field_corners"
+                )
+            })?;
+        let result = refine_video_with_field_corners(
+            &existing,
+            &left,
+            &right,
+            &fc,
+            RefineVideoOptions {
+                config: Some(config),
+                refine_optics: [args.refine_optics; 2],
+                framing_override,
+            },
+            &mut |progress| eprintln!("[{}] {}", progress.step, progress.detail),
+            interrupted,
+        )?;
+        let profile_id = refined_lens_profile_id(&existing, &result.calibration);
+        (result, profile_id)
+    } else {
+        let result = calibrate_videos(
+            &left,
+            &right,
+            CalibrateVideosOptions {
+                left_params: load(args.left_profile.as_deref())?,
+                right_params: load(args.right_profile.as_deref())?,
+                config: Some(config),
+                sync_offset_us: args.sync_offset_us,
+                field_corners,
+                framing_override,
+            },
+            &mut |progress| eprintln!("[{}] {}", progress.step, progress.detail),
+            interrupted,
+        )
+        .map_err(|error| match error {
+            reco_calibrate::video::CalibrateVideosError::TimingRequired => anyhow::anyhow!(
+                "Could not determine synchronization from IMU or audio. Rerun with --sync-offset-ms <ms> (positive skips right leading media, negative skips left). Use 0 if the videos are synchronized."
+            ),
+            other => other.into(),
+        })?;
+        (
+            result,
+            lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
+        )
+    };
+    let metadata =
+        reco_io::calibration_archive::metadata_now(profile_id, source_footage_names(&left, &right));
     publish_result(
         &result,
         Path::new(&args.output),
@@ -347,6 +405,22 @@ fn path_basename(raw: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| raw.to_owned())
+}
+
+/// Preserve the prior calibration's `lens_profile_id` when refinement left lenses unchanged
+/// (including `--refine-optics` when off-texture-only corners skip optical fitting).
+fn refined_lens_profile_id(
+    existing: &reco_core::calibration::Calibration,
+    refined: &reco_core::calibration::Calibration,
+) -> Option<String> {
+    if refined.lenses == existing.lenses {
+        existing
+            .metadata
+            .as_ref()
+            .and_then(|m| m.lens_profile_id.clone())
+    } else {
+        None
+    }
 }
 
 /// Derive a single metadata lens profile identifier from optional left/right CLI profile paths.
@@ -390,12 +464,7 @@ fn print_results(result: &reco_calibrate::CalibrationResult, output: &str, total
     eprintln!("  Frames used:     {}/{total_pairs}", result.frames_used);
     eprintln!("  Total matches:   {}", result.total_matches);
     eprintln!("  Assessment:      {:?}", result.assessment);
-    eprintln!("\nPlacement parameters (S² CameraRig):");
-    let rig = result
-        .calibration
-        .projection
-        .camera_rig()
-        .expect("stereo calibration produces a CameraRig projection");
+    eprintln!("\nPlacement parameters:");
     eprintln!(
         "  framing: yaw={:.4} ({:.2} deg), tilt={:.4} ({:.2} deg), roll={:.4} ({:.2} deg)",
         result.calibration.framing.yaw,
@@ -405,16 +474,27 @@ fn print_results(result: &reco_calibrate::CalibrationResult, output: &str, total
         result.calibration.framing.roll,
         result.calibration.framing.roll.to_degrees(),
     );
-    if result.calibration.field_corners.is_some() {
-        eprintln!("  field_corners: set (4 corners)");
-    }
-    for (idx, cam) in rig.cameras.iter().enumerate() {
+    if let Some(fc) = &result.calibration.field_corners {
+        let on_sensor = fc
+            .corners
+            .iter()
+            .filter(|c| c.as_source().is_some())
+            .count();
         eprintln!(
-            "  camera[{idx}]: rot=[{:.5}, {:.5}, {:.5}] rad, seam_bias={:.4} rad",
-            cam.rotation[0], cam.rotation[1], cam.rotation[2], cam.seam_bias_rad,
+            "  field_corners: set (4 corners, {on_sensor} on-sensor, far_mid={}, near_mid={})",
+            fc.far_mid.is_some(),
+            fc.near_mid.is_some(),
         );
     }
-    eprintln!("  blend_width_rad: {:.4}", rig.blend_width_rad);
+    if let Some(rig) = result.calibration.projection.camera_rig() {
+        for (idx, cam) in rig.cameras.iter().enumerate() {
+            eprintln!(
+                "  camera[{idx}]: rot=[{:.5}, {:.5}, {:.5}] rad, seam_bias={:.4} rad",
+                cam.rotation[0], cam.rotation[1], cam.rotation[2], cam.seam_bias_rad,
+            );
+        }
+        eprintln!("  blend_width_rad: {:.4}", rig.blend_width_rad);
+    }
 
     for (i, check) in result.overlap_checks.iter().enumerate() {
         eprintln!(
@@ -594,6 +674,52 @@ mod tests {
             Some("right:right.json".into())
         );
         assert_eq!(lens_profile_id(None, None), None);
+
+        // --refine-optics preserves lens_profile_id when off-texture corners skip optical fitting
+        // (lenses unchanged), and clears it once lenses actually change.
+        let mut existing = Calibration::new(
+            vec![Lens::fisheye(64, 64, 40.0, 40.0, 32.0, 32.0, [0.0; 4]); 2],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        existing.metadata = Some(CalibrationMetadata {
+            saved_at: "2026-05-01T10:00:00Z".into(),
+            software_version: "0.5.4".into(),
+            lens_profile_id: Some("gopro.json".into()),
+            source_footage: vec!["left.mp4".into(), "right.mp4".into()],
+        });
+        let make_frame = |ts| reco_calibrate::LumaFrame {
+            width: 64,
+            height: 64,
+            y: (0..64 * 64).map(|i| ((i * 37) % 251) as u8).collect(),
+            timestamp_us: ts,
+        };
+        let frames = vec![(make_frame(0), make_frame(0))];
+        let ray_corners = reco_calibrate::FieldCornerConstraints::new(
+            reco_core::calibration::FieldCorners::new([
+                reco_core::projection::RigPoint::Ray([-0.5, -0.2, -0.8]),
+                reco_core::projection::RigPoint::Ray([0.5, -0.2, -0.8]),
+                reco_core::projection::RigPoint::Ray([0.7, -0.3, -0.6]),
+                reco_core::projection::RigPoint::Ray([-0.7, -0.3, -0.6]),
+            ]),
+        );
+        let skipped = reco_calibrate::refine_with_field_corners(
+            &existing,
+            &frames,
+            &ray_corners,
+            [true, true],
+            FramingOverride::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            refined_lens_profile_id(&existing, &skipped.calibration),
+            Some("gopro.json".into())
+        );
+
+        let mut modified = existing.clone();
+        modified.lenses[0].fx *= 1.02;
+        assert_eq!(refined_lens_profile_id(&existing, &modified), None);
     }
 
     #[test]
@@ -638,7 +764,7 @@ mod tests {
         assert!(!partial.is_full_field);
         assert_eq!(
             fc.corners[0],
-            SourceCoord::Pixel {
+            CornerCoord::Pixel {
                 camera: 0,
                 pixel: [120.5, 400.0]
             }
@@ -698,6 +824,68 @@ mod tests {
         assert!(
             check_field_corners_output_collision(Some(separate.to_str().unwrap()), &out).is_ok()
         );
+
+        // JSON file parsing supports mixed RigPoint::Source + RigPoint::Ray + far_mid.
+        let mixed = reco_core::calibration::FieldCorners {
+            corners: [
+                reco_core::projection::RigPoint::Source(reco_core::projection::SourcePoint {
+                    camera: 0,
+                    position: [0.1, 0.2],
+                }),
+                reco_core::projection::RigPoint::Source(reco_core::projection::SourcePoint {
+                    camera: 1,
+                    position: [0.9, 0.2],
+                }),
+                reco_core::projection::RigPoint::Ray([0.6, -0.4, -0.69]),
+                reco_core::projection::RigPoint::Ray([-0.6, -0.4, -0.69]),
+            ],
+            far_mid: Some(reco_core::projection::SourcePoint {
+                camera: 1,
+                position: [0.5, 0.2],
+            }),
+            near_mid: None,
+        };
+        std::fs::write(&separate, serde_json::to_string_pretty(&mixed).unwrap()).unwrap();
+        let loaded = parse_field_corners(Some(separate.to_str().unwrap()), None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, VideoFieldCorners::from(mixed));
+
+        // --refine and --refine-optics parsing and mutual-exclusion gates.
+        let refine_only = Command::try_parse_from([
+            "calibrate",
+            "left.mp4",
+            "right.mp4",
+            "--refine",
+            "existing.json",
+            "--refine-optics",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(refine_only.refine.as_deref(), Some("existing.json"));
+        assert!(refine_only.refine_optics);
+        assert!(
+            Command::try_parse_from(["calibrate", "left.mp4", "right.mp4", "--refine-optics"])
+                .is_err()
+        );
+        for conflicting in [
+            ["--left-profile", "l.json"],
+            ["--right-profile", "r.json"],
+            ["--sync-offset-ms", "0"],
+        ] {
+            assert!(
+                Command::try_parse_from([
+                    "calibrate",
+                    "left.mp4",
+                    "right.mp4",
+                    "--refine",
+                    "existing.json",
+                    conflicting[0],
+                    conflicting[1],
+                ])
+                .is_err()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

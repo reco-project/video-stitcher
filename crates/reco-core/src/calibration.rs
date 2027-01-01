@@ -981,16 +981,35 @@ pub struct Framing {
     pub roll: f64,
 }
 
-/// Four field-corner observations in source-image space.
+/// Four canonically ordered field-corner anchors plus optional interior touchline points.
 ///
-/// Ordered `[far_left, far_right, near_right, near_left]` when used for
-/// rig leveling; convex boundary checks (`Calibration::field_boundary`)
-/// accept any corner order.
+/// Corners are ordered `[far_left, far_right, near_right, near_left]` around the
+/// field perimeter and may mix in-sensor [`RigPoint::Source`](crate::projection::RigPoint::Source)
+/// observations with extrapolated off-texture [`RigPoint::Ray`](crate::projection::RigPoint::Ray)
+/// directions in rig space.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldCorners {
-    /// Four source observations forming the field perimeter.
-    pub corners: [crate::projection::SourcePoint; 4],
+    /// Four corners ordered `[far_left, far_right, near_right, near_left]`.
+    pub corners: [crate::projection::RigPoint; 4],
+    /// Optional interior point along the far touchline (`far_left -> far_right`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_mid: Option<crate::projection::SourcePoint>,
+    /// Optional interior point along the near touchline (`near_left -> near_right`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_mid: Option<crate::projection::SourcePoint>,
+}
+
+impl FieldCorners {
+    /// Create field corners in canonical `[far_left, far_right, near_right, near_left]` order
+    /// with no interior touchline midpoints.
+    pub const fn new(corners: [crate::projection::RigPoint; 4]) -> Self {
+        Self {
+            corners,
+            far_mid: None,
+            near_mid: None,
+        }
+    }
 }
 
 /// Provenance metadata recorded when a [`Calibration`] document is saved.
@@ -1272,11 +1291,18 @@ mod tests {
         full.sync_drift_ppm = -37.7;
         full.field_corners = Some(FieldCorners {
             corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
-                |position| crate::projection::SourcePoint {
-                    camera: 0,
-                    position,
+                |position| {
+                    crate::projection::RigPoint::Source(crate::projection::SourcePoint {
+                        camera: 0,
+                        position,
+                    })
                 },
             ),
+            far_mid: Some(crate::projection::SourcePoint {
+                camera: 0,
+                position: [0.4, 0.3],
+            }),
+            near_mid: None,
         });
         let val = serde_json::to_value(&full).unwrap();
         assert!(
@@ -1323,6 +1349,8 @@ mod tests {
             ("/projection/cameras/0", "rotation", "rotaton"),
             ("/framing", "roll", "rol"),
             ("/field_corners", "corners", "coners"),
+            ("/field_corners", "far_mid", "far_md"),
+            ("/field_corners/corners/0/source", "position", "positon"),
         ] {
             let mut v = serde_json::to_value(&full).unwrap();
             let map = v.pointer_mut(obj).unwrap().as_object_mut().unwrap();

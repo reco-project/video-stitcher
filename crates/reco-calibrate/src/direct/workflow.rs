@@ -4,8 +4,7 @@ use super::matching::{Image, measure};
 use super::preparation::{BlurCache, coarse_cached, refine_cached};
 use super::solver::{Control, Solution};
 use super::support::{balance_vertical_bands, select_patches};
-use crate::field_corners::FieldCornerConstraints;
-use reco_core::calibration::Calibration;
+use reco_core::calibration::{Calibration, FieldCorners};
 use std::time::{Duration, Instant};
 
 pub(crate) struct Proposal {
@@ -23,7 +22,7 @@ pub(crate) fn fit(
     seed: Calibration,
     images: &[Image; 2],
     optics: [bool; 2],
-    field_corners: Option<&FieldCornerConstraints>,
+    field_corners: Option<&FieldCorners>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
     on_status: &mut dyn FnMut(String),
@@ -85,7 +84,7 @@ fn evaluate_start(
     images: &[Image; 2],
     cache: &mut BlurCache<'_>,
     optics: [bool; 2],
-    field_corners: Option<&FieldCornerConstraints>,
+    field_corners: Option<&FieldCorners>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<Proposal, String> {
@@ -97,17 +96,42 @@ fn evaluate_start(
     }
     let coarse_cal =
         coarse_cached(start, cache, &coarse_patches, optics, pool, control)?.into_calibration()?;
+    refine_from_seed(
+        coarse_cal,
+        images,
+        cache,
+        optics,
+        field_corners,
+        pool,
+        control,
+        started,
+    )
+}
 
-    // Select clean interior patches on the coarse solution and filter out foreground/moving
+/// Fine overlap patch selection, bidirectional outlier filtering, and TRF refinement
+/// starting from an already aligned calibration (skipping overlap discovery and coarse fit).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_from_seed(
+    seed: Calibration,
+    images: &[Image; 2],
+    cache: &mut BlurCache<'_>,
+    optics: [bool; 2],
+    field_corners: Option<&FieldCorners>,
+    pool: &rayon::ThreadPool,
+    control: &Control<'_>,
+    started: Instant,
+) -> Result<Proposal, String> {
+    control.check()?;
+    // Select clean interior patches on the aligned seed and filter out foreground/moving
     // outliers via bidirectional patch matching before fine TRF refinement.
-    let support = select_patches(&coarse_cal, &images[0], 0.02, true, || control.check())?;
+    let support = select_patches(&seed, &images[0], 0.02, true, || control.check())?;
     let initial_patches = support.len();
     if initial_patches < 15 {
         return Err("insufficient textured overlap after coarse fit".into());
     }
     let measured = {
         let prepared = cache.get(1.2, || control.check())?;
-        measure(&coarse_cal, prepared, &support, pool, &|| control.check())?
+        measure(&seed, prepared, &support, pool, &|| control.check())?
     };
     let accepted: Vec<Vec<[f64; 2]>> = measured
         .into_iter()
@@ -121,15 +145,7 @@ fn evaluate_start(
     let balanced =
         balance_vertical_bands(accepted, images[0].dimensions()[1], |p| p[p.len() / 2][1]);
     let fitting_patches = balanced.len();
-    let refined = refine_cached(
-        coarse_cal,
-        cache,
-        &balanced,
-        optics,
-        field_corners,
-        pool,
-        control,
-    )?;
+    let refined = refine_cached(seed, cache, &balanced, optics, field_corners, pool, control)?;
     control.check()?;
     Ok(Proposal {
         refinement: refined.stages,

@@ -54,6 +54,10 @@ reco calibrate left.mp4 right.mp4 \
 reco calibrate left.mp4 right.mp4 \
   --field-corners "0:120,400;1:3700,410;1:3500,1900;0:250,1880" \
   --field-far-mid "1:1920,405" -o match.json
+
+# Post-stitch refinement of an existing calibration with field corners (add --refine-optics to refine lenses)
+reco calibrate left.mp4 right.mp4 \
+  --refine match.json --field-corners corners.json --refine-optics -o match.json
 ```
 
 <!-- generated:cli:calibrate -->

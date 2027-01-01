@@ -38,15 +38,46 @@ pub struct SourcePoint {
     pub position: [f64; 2],
 }
 
-/// Why a calibrated source-image point could not be mapped to an angle.
+/// A point on the rig's unit sphere `S²`: either an in-sensor camera observation
+/// or an extrapolated rig-space ray outside any camera texture.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RigPoint {
+    /// Anchored to an actual in-sensor camera pixel (moves with lens optics during calibration).
+    Source(SourcePoint),
+    /// Extrapolated unit direction in rig space (outside any camera texture, invariant to framing).
+    Ray([f64; 3]),
+}
+
+impl RigPoint {
+    /// Return the underlying in-sensor [`SourcePoint`], or `None` for an off-texture ray.
+    #[inline]
+    pub const fn as_source(self) -> Option<SourcePoint> {
+        match self {
+            Self::Source(pt) => Some(pt),
+            Self::Ray(_) => None,
+        }
+    }
+}
+
+impl From<SourcePoint> for RigPoint {
+    #[inline]
+    fn from(point: SourcePoint) -> Self {
+        Self::Source(point)
+    }
+}
+
+/// Why a calibrated source-image or rig point could not be mapped to an angle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum SourceMapError {
     /// The camera index is not present in this calibration.
     #[error("camera index is outside the calibration")]
     InvalidCamera,
-    /// The point is outside the normalized image or contains a non-finite value.
-    #[error("source point must be finite and within [0, 1]")]
+    /// The point is outside the normalized image, non-finite, or a zero-length ray.
+    #[error(
+        "point must be finite and valid (normalized [0, 1] source coordinates or non-zero ray)"
+    )]
     InvalidPoint,
     /// The inverse lens/geometry calculation has no finite solution.
     #[error("source point has no finite mapped direction")]
@@ -299,6 +330,22 @@ impl Calibration {
             return Err(SourceMapError::NoDirection);
         }
         ray.try_normalize(1e-12).ok_or(SourceMapError::NoDirection)
+    }
+
+    /// Unproject a [`RigPoint`] into a unit rig-space ray on `S²`
+    /// (independent of [`crate::calibration::Framing`]).
+    pub fn unproject_rig_point_rig(&self, point: RigPoint) -> Result<Vector3<f64>, SourceMapError> {
+        match point {
+            RigPoint::Source(pt) => self.unproject_source_ray_rig(pt),
+            RigPoint::Ray(dir) => {
+                if !dir.iter().all(|v| v.is_finite()) {
+                    return Err(SourceMapError::InvalidPoint);
+                }
+                Vector3::from(dir)
+                    .try_normalize(1e-9)
+                    .ok_or(SourceMapError::InvalidPoint)
+            }
+        }
     }
 
     /// Map a normalized source-image point to world-reference yaw/pitch on `S²`.

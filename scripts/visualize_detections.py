@@ -83,8 +83,13 @@ def load_calibration(cal_path):
     ):
         raise ValueError(f"invalid sync_drift_ppm={raw_drift!r}")
     corners = (cal.get("field_corners") or {}).get("corners", [])
+    sources = [
+        p["source"]
+        for p in corners
+        if isinstance(p, dict) and isinstance(p.get("source"), dict)
+    ]
     left, right = (
-        [p["position"] for p in corners if p["camera"] == camera] or None
+        [s["position"] for s in sources if s.get("camera") == camera] or None
         for camera in (0, 1)
     )
     return left, right, sync_offset_us, float(raw_drift)

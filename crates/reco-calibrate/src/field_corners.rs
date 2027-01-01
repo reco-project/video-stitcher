@@ -8,7 +8,7 @@
 
 use nalgebra::Vector3;
 use reco_core::calibration::{Calibration, FieldCorners, Framing};
-use reco_core::projection::{SourcePoint, spherical_map::rodrigues_matrix};
+use reco_core::projection::{RigPoint, SourcePoint, spherical_map::rodrigues_matrix};
 use serde::{Deserialize, Serialize};
 
 use crate::CalibrateError;
@@ -23,21 +23,14 @@ fn default_true() -> bool {
 
 /// Optional field-corner constraints for rig leveling and blind optical refinement.
 ///
-/// Corners must be ordered `[far_left, far_right, near_right, near_left]` around any
-/// visible axis-aligned rectangle on the field plane. Optional interior touchline
-/// points (`far_mid`, `near_mid`) may come from any camera covering that point
-/// (no overlap requirement) and constrain outer-wing `fx`/`k1` during blind fitting.
+/// Wraps canonical [`FieldCorners`] (`[far_left, far_right, near_right, near_left]`
+/// plus optional `far_mid` / `near_mid`) with a persistence flag indicating whether
+/// the rectangle covers the full field perimeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldCornerConstraints {
-    /// Four field corners ordered `[far_left, far_right, near_right, near_left]`.
+    /// Four canonically ordered field corners and optional touchline midpoints.
     pub corners: FieldCorners,
-    /// Optional interior point along the far touchline (`far_left -> far_right`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub far_mid: Option<SourcePoint>,
-    /// Optional interior point along the near touchline (`near_left -> near_right`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub near_mid: Option<SourcePoint>,
     /// Whether `corners` represent the full field perimeter (default `true`).
     ///
     /// Set to `false` when supplying an interior rectangle (e.g. half-pitch or
@@ -103,13 +96,32 @@ pub(crate) fn validate_source_point(
     Ok(())
 }
 
+/// Validate a single [`RigPoint`] (on-sensor [`SourcePoint`] or finite non-zero rig ray).
+pub(crate) fn validate_rig_point(
+    label: &str,
+    p: RigPoint,
+    camera_count: usize,
+) -> Result<(), CalibrateError> {
+    match p {
+        RigPoint::Source(sp) => validate_source_point(label, sp, camera_count),
+        RigPoint::Ray(dir) => {
+            if !dir.iter().all(|v| v.is_finite())
+                || Vector3::from(dir).try_normalize(1e-9).is_none()
+            {
+                return Err(CalibrateError::InvalidConfig(format!(
+                    "{label}: rig ray {dir:?} must be finite and non-zero"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 impl FieldCornerConstraints {
-    /// Create constraints from four ordered normalized corners with no extra touchline points.
+    /// Create full-field constraints from canonical [`FieldCorners`].
     pub fn new(corners: FieldCorners) -> Self {
         Self {
             corners,
-            far_mid: None,
-            near_mid: None,
             is_full_field: true,
         }
     }
@@ -138,57 +150,57 @@ impl FieldCornerConstraints {
         ];
         Ok(Self {
             corners: FieldCorners {
-                corners: normalized,
+                corners: normalized.map(RigPoint::Source),
+                far_mid: far_mid
+                    .map(|(cam, xy)| pixel_to_source_point("far_mid", cam, xy, source_dims))
+                    .transpose()?,
+                near_mid: near_mid
+                    .map(|(cam, xy)| pixel_to_source_point("near_mid", cam, xy, source_dims))
+                    .transpose()?,
             },
-            far_mid: far_mid
-                .map(|(cam, xy)| pixel_to_source_point("far_mid", cam, xy, source_dims))
-                .transpose()?,
-            near_mid: near_mid
-                .map(|(cam, xy)| pixel_to_source_point("near_mid", cam, xy, source_dims))
-                .transpose()?,
             is_full_field: true,
         })
     }
 
-    /// Validate camera indices and normalized `[0, 1]` coordinates.
+    /// Validate corner anchors (camera indices, normalized `[0, 1]` coordinates, or finite
+    /// non-zero rays) and optional on-sensor touchline midpoints.
     pub fn validate(&self, camera_count: usize) -> Result<(), CalibrateError> {
-        let names = ["far_left", "far_right", "near_right", "near_left"];
-        for (name, &pt) in names.iter().zip(&self.corners.corners) {
-            validate_source_point(name, pt, camera_count)?;
-        }
-        if let Some(pt) = self.far_mid {
-            validate_source_point("far_mid", pt, camera_count)?;
-            reject_duplicate_midpoint(
-                "far_mid",
-                pt,
-                self.corners.corners[0],
-                self.corners.corners[1],
-            )?;
-        }
-        if let Some(pt) = self.near_mid {
-            validate_source_point("near_mid", pt, camera_count)?;
-            reject_duplicate_midpoint(
-                "near_mid",
-                pt,
-                self.corners.corners[3],
-                self.corners.corners[2],
-            )?;
-        }
-        Ok(())
+        validate_field_corners(&self.corners, camera_count)
     }
+}
+
+pub(crate) fn validate_field_corners(
+    field: &FieldCorners,
+    camera_count: usize,
+) -> Result<(), CalibrateError> {
+    let names = ["far_left", "far_right", "near_right", "near_left"];
+    for (name, &pt) in names.iter().zip(&field.corners) {
+        validate_rig_point(name, pt, camera_count)?;
+    }
+    if let Some(pt) = field.far_mid {
+        validate_source_point("far_mid", pt, camera_count)?;
+        reject_duplicate_midpoint("far_mid", pt, field.corners[0], field.corners[1])?;
+    }
+    if let Some(pt) = field.near_mid {
+        validate_source_point("near_mid", pt, camera_count)?;
+        reject_duplicate_midpoint("near_mid", pt, field.corners[3], field.corners[2])?;
+    }
+    Ok(())
 }
 
 fn reject_duplicate_midpoint(
     name: &str,
     mid: SourcePoint,
-    endpoint_a: SourcePoint,
-    endpoint_b: SourcePoint,
+    endpoint_a: RigPoint,
+    endpoint_b: RigPoint,
 ) -> Result<(), CalibrateError> {
     const MIN_ENDPOINT_SEP: f64 = 1e-4;
-    let close = |p: SourcePoint, q: SourcePoint| {
-        p.camera == q.camera
-            && ((p.position[0] - q.position[0]).hypot(p.position[1] - q.position[1])
-                < MIN_ENDPOINT_SEP)
+    let close = |p: SourcePoint, q: RigPoint| {
+        q.as_source().is_some_and(|q| {
+            p.camera == q.camera
+                && ((p.position[0] - q.position[0]).hypot(p.position[1] - q.position[1])
+                    < MIN_ENDPOINT_SEP)
+        })
     };
     if close(mid, endpoint_a) || close(mid, endpoint_b) {
         return Err(CalibrateError::InvalidConfig(format!(
@@ -406,30 +418,35 @@ pub fn level_framing_from_rays(rays: [Vector3<f64>; 4]) -> Result<FieldLeveling,
 }
 
 /// Derive closed-form [`Framing`] (`yaw`, `tilt`, `roll`) and touchline-bow diagnostics
-/// from normalized [`FieldCornerConstraints`] on any validated [`Calibration`].
+/// from canonical [`FieldCorners`] (supporting mixed [`RigPoint::Source`] and off-texture
+/// [`RigPoint::Ray`] corners) on any validated [`Calibration`].
 pub fn level_framing_from_field_corners(
     cal: &Calibration,
-    constraints: &FieldCornerConstraints,
+    field_corners: &FieldCorners,
 ) -> Result<FieldLeveling, CalibrateError> {
     cal.validate()
         .map_err(|e| CalibrateError::InvalidConfig(e.to_string()))?;
-    constraints.validate(cal.projection.camera_count())?;
+    validate_field_corners(field_corners, cal.projection.camera_count())?;
 
-    let unproject = |label: &str, pt: SourcePoint| -> Result<Vector3<f64>, CalibrateError> {
+    let unproject_corner = |label: &str, pt: RigPoint| -> Result<Vector3<f64>, CalibrateError> {
+        cal.unproject_rig_point_rig(pt)
+            .map_err(|e| CalibrateError::Alignment(format!("{label}: {e}")))
+    };
+    let unproject_mid = |label: &str, pt: SourcePoint| -> Result<Vector3<f64>, CalibrateError> {
         cal.unproject_source_ray_rig(pt)
             .map_err(|e| CalibrateError::Alignment(format!("{label}: {e}")))
     };
     let names = ["far_left", "far_right", "near_right", "near_left"];
     let rays = [
-        unproject(names[0], constraints.corners.corners[0])?,
-        unproject(names[1], constraints.corners.corners[1])?,
-        unproject(names[2], constraints.corners.corners[2])?,
-        unproject(names[3], constraints.corners.corners[3])?,
+        unproject_corner(names[0], field_corners.corners[0])?,
+        unproject_corner(names[1], field_corners.corners[1])?,
+        unproject_corner(names[2], field_corners.corners[2])?,
+        unproject_corner(names[3], field_corners.corners[3])?,
     ];
     let geom = evaluate_rays(rays).map_err(CalibrateError::Alignment)?;
     let mut leveling = level_from_geometry(&geom)?;
-    if let Some(pt) = constraints.far_mid {
-        let p_fm = unproject("far_mid", pt)?;
+    if let Some(pt) = field_corners.far_mid {
+        let p_fm = unproject_mid("far_mid", pt)?;
         if (p_fm - rays[0]).norm() < 1e-3 || (p_fm - rays[1]).norm() < 1e-3 {
             return Err(CalibrateError::InvalidConfig(
                 "far_mid coincides with a far touchline corner".into(),
@@ -437,8 +454,8 @@ pub fn level_framing_from_field_corners(
         }
         leveling.far_mid_bow_rad = Some(geom.n_far.dot(&p_fm).clamp(-1.0, 1.0).asin());
     }
-    if let Some(pt) = constraints.near_mid {
-        let p_nm = unproject("near_mid", pt)?;
+    if let Some(pt) = field_corners.near_mid {
+        let p_nm = unproject_mid("near_mid", pt)?;
         if (p_nm - rays[3]).norm() < 1e-3 || (p_nm - rays[2]).norm() < 1e-3 {
             return Err(CalibrateError::InvalidConfig(
                 "near_mid coincides with a near touchline corner".into(),
@@ -449,50 +466,75 @@ pub fn level_framing_from_field_corners(
     Ok(leveling)
 }
 
-/// Evaluate smooth unitless geometric residuals for the direct blind solver:
-/// `[vx . vy]` plus optional `[n_far . p_fm]` and `[n_near . p_nm]`.
+/// Evaluate off-texture-safe smooth unitless geometric residuals for the direct blind solver:
+/// - `[vx . vy]` orthogonality residual **only when all 4 corners are `RigPoint::Source`**
+///   (never allowing an extrapolated `RigPoint::Ray` to bias lens intrinsics),
+/// - `[n_far . p_fm]` bow residual whenever `far_mid` is present and `far_left`/`far_right`
+///   are both `RigPoint::Source` (even if near corners are off-texture rays),
+/// - `[n_near . p_nm]` bow residual whenever `near_mid` is present and `near_left`/`near_right`
+///   are both `RigPoint::Source`.
 ///
-/// Returns `Ok(None)` when a trial lens step pushes any point outside the optical domain
-/// or makes the quad degenerate (signaling `Trf` to contract its trust region).
+/// Returns `Ok(None)` when a trial lens step pushes any active on-sensor point outside the
+/// optical domain or makes the active geometry degenerate (signaling `Trf` to contract its
+/// trust region).
 pub(crate) fn solver_residuals(
     cal: &Calibration,
-    constraints: &FieldCornerConstraints,
+    field: &FieldCorners,
 ) -> Result<Option<[Option<f64>; 3]>, String> {
-    let mut rays = [Vector3::zeros(); 4];
-    for (slot, &pt) in rays.iter_mut().zip(&constraints.corners.corners) {
-        let Ok(ray) = cal.unproject_source_ray_rig(pt) else {
+    let sources = field.corners.map(RigPoint::as_source);
+    let ortho = if let [Some(fl), Some(fr), Some(nr), Some(nl)] = sources {
+        let mut rays = [Vector3::zeros(); 4];
+        for (slot, pt) in rays.iter_mut().zip([fl, fr, nr, nl]) {
+            let Ok(ray) = cal.unproject_source_ray_rig(pt) else {
+                return Ok(None);
+            };
+            *slot = ray;
+        }
+        let Ok(geom) = evaluate_rays(rays) else {
             return Ok(None);
         };
-        *slot = ray;
-    }
-    let Ok(geom) = evaluate_rays(rays) else {
+        Some(geom.vx.dot(&geom.vy))
+    } else {
+        None
+    };
+
+    let touchline_bow = |mid: Option<SourcePoint>,
+                         left: Option<SourcePoint>,
+                         right: Option<SourcePoint>|
+     -> Option<Option<f64>> {
+        let (Some(mid_pt), Some(left_pt), Some(right_pt)) = (mid, left, right) else {
+            return Some(None);
+        };
+        let p_left = cal.unproject_source_ray_rig(left_pt).ok()?;
+        let p_right = cal.unproject_source_ray_rig(right_pt).ok()?;
+        let p_mid = cal.unproject_source_ray_rig(mid_pt).ok()?;
+        if (p_mid - p_left).norm() < 1e-3 || (p_mid - p_right).norm() < 1e-3 {
+            return None;
+        }
+        let normal = p_left.cross(&p_right).try_normalize(1e-9)?;
+        Some(Some(normal.dot(&p_mid)))
+    };
+
+    let Some(far_bow) = touchline_bow(field.far_mid, sources[0], sources[1]) else {
         return Ok(None);
     };
-    let ortho = geom.vx.dot(&geom.vy);
-    let far_bow = match constraints.far_mid {
-        Some(pt) => {
-            let Ok(p_fm) = cal.unproject_source_ray_rig(pt) else {
-                return Ok(None);
-            };
-            Some(geom.n_far.dot(&p_fm))
-        }
-        None => None,
+    let Some(near_bow) = touchline_bow(field.near_mid, sources[3], sources[2]) else {
+        return Ok(None);
     };
-    let near_bow = match constraints.near_mid {
-        Some(pt) => {
-            let Ok(p_nm) = cal.unproject_source_ray_rig(pt) else {
-                return Ok(None);
-            };
-            Some(geom.n_near.dot(&p_nm))
-        }
-        None => None,
-    };
-    Ok(Some([Some(ortho), far_bow, near_bow]))
+
+    Ok(Some([ortho, far_bow, near_bow]))
 }
 
-/// Number of scalar geometric residual terms emitted by [`solver_residuals`].
-pub(crate) fn solver_residual_count(constraints: &FieldCornerConstraints) -> usize {
-    1 + usize::from(constraints.far_mid.is_some()) + usize::from(constraints.near_mid.is_some())
+/// Number of active on-sensor scalar geometric residual terms emitted by [`solver_residuals`].
+pub(crate) fn solver_residual_count(field: &FieldCorners) -> usize {
+    let all_source = field.corners.iter().all(|c| c.as_source().is_some());
+    let far_bow = field.far_mid.is_some()
+        && field.corners[0].as_source().is_some()
+        && field.corners[1].as_source().is_some();
+    let near_bow = field.near_mid.is_some()
+        && field.corners[3].as_source().is_some()
+        && field.corners[2].as_source().is_some();
+    usize::from(all_source) + usize::from(far_bow) + usize::from(near_bow)
 }
 
 #[cfg(test)]
@@ -629,26 +671,61 @@ mod tests {
                 position: uv,
             }
         };
-        let constraints = FieldCornerConstraints {
-            corners: FieldCorners {
-                corners: [
-                    project_cam(0, -40.0, -70.0),
-                    project_cam(1, 40.0, -70.0),
-                    project_cam(1, 40.0, -14.0),
-                    project_cam(0, -40.0, -14.0),
-                ],
-            },
+        let field = FieldCorners {
+            corners: [
+                project_cam(0, -40.0, -70.0),
+                project_cam(1, 40.0, -70.0),
+                project_cam(1, 40.0, -14.0),
+                project_cam(0, -40.0, -14.0),
+            ]
+            .map(RigPoint::Source),
             // Put far_mid strictly inside camera 1 (not in overlap) to confirm no overlap assumption.
             far_mid: Some(project_cam(1, 15.0, -70.0)),
             near_mid: Some(project_cam(0, -10.0, -14.0)),
-            is_full_field: true,
         };
-        let res = level_framing_from_field_corners(&cal, &constraints).unwrap();
+        let res = level_framing_from_field_corners(&cal, &field).unwrap();
         assert!((res.framing.yaw - truth.yaw).abs() < 1e-8);
         assert!((res.framing.tilt - truth.tilt).abs() < 1e-8);
         assert!((res.framing.roll - truth.roll).abs() < 1e-8);
         assert!(res.far_mid_bow_rad.unwrap().abs() < 1e-8);
         assert!(res.near_mid_bow_rad.unwrap().abs() < 1e-8);
+
+        // Mixed Source (far touchline) + off-texture Ray (near touchline) levels cleanly and
+        // activates only the far_mid bow residual (never ortho or near_mid bow).
+        let ray_nr = cal.unproject_rig_point_rig(field.corners[2]).unwrap();
+        let ray_nl = cal.unproject_rig_point_rig(field.corners[3]).unwrap();
+        let mixed = FieldCorners {
+            corners: [
+                field.corners[0],
+                field.corners[1],
+                RigPoint::Ray([ray_nr.x, ray_nr.y, ray_nr.z]),
+                RigPoint::Ray([ray_nl.x, ray_nl.y, ray_nl.z]),
+            ],
+            far_mid: field.far_mid,
+            near_mid: field.near_mid,
+        };
+        let mixed_res = level_framing_from_field_corners(&cal, &mixed).unwrap();
+        assert!((mixed_res.framing.yaw - truth.yaw).abs() < 1e-8);
+        assert!((mixed_res.framing.tilt - truth.tilt).abs() < 1e-8);
+        assert!((mixed_res.framing.roll - truth.roll).abs() < 1e-8);
+        assert!(mixed_res.far_mid_bow_rad.unwrap().abs() < 1e-8);
+        assert!(mixed_res.near_mid_bow_rad.unwrap().abs() < 1e-8);
+        assert_eq!(solver_residual_count(&mixed), 1);
+        let [ortho, far_bow, near_bow] = solver_residuals(&cal, &mixed).unwrap().unwrap();
+        assert!(ortho.is_none());
+        assert!(far_bow.unwrap().abs() < 1e-8);
+        assert!(near_bow.is_none());
+
+        // Off-texture corners with no eligible on-sensor midpoint emit zero residuals.
+        let no_res = FieldCorners {
+            far_mid: None,
+            ..mixed.clone()
+        };
+        assert_eq!(solver_residual_count(&no_res), 0);
+        assert_eq!(
+            solver_residuals(&cal, &no_res).unwrap().unwrap(),
+            [None, None, None]
+        );
 
         // Mono cylindrical panorama with > 180 deg behind-camera near corners.
         let cyl = Calibration::new(
@@ -679,15 +756,16 @@ mod tests {
                 ],
             }
         };
-        let cyl_constraints = FieldCornerConstraints::new(FieldCorners {
-            corners: [
+        let cyl_field = FieldCorners::new(
+            [
                 cyl_pt(-50.0, -68.0),
                 cyl_pt(50.0, -68.0),
                 cyl_pt(50.0, 2.0),
                 cyl_pt(-50.0, 2.0),
-            ],
-        });
-        let cyl_res = level_framing_from_field_corners(&cyl, &cyl_constraints).unwrap();
+            ]
+            .map(RigPoint::Source),
+        );
+        let cyl_res = level_framing_from_field_corners(&cyl, &cyl_field).unwrap();
         assert!((cyl_res.framing.yaw - cyl_truth.yaw).abs() < 1e-8);
         assert!((cyl_res.framing.tilt - cyl_truth.tilt).abs() < 1e-8);
         assert!((cyl_res.framing.roll - cyl_truth.roll).abs() < 1e-8);
@@ -745,8 +823,49 @@ mod tests {
         )
         .unwrap();
         assert!(dup_mid.validate(2).is_err());
-        dup_mid.far_mid = None;
-        dup_mid.near_mid = Some(dup_mid.corners.corners[2]);
+        dup_mid.corners.far_mid = None;
+        dup_mid.corners.near_mid = dup_mid.corners.corners[2].as_source();
         assert!(dup_mid.validate(2).is_err());
+    }
+
+    #[test]
+    fn canonicalized_off_center_wide_pitch_recovers_zero_yaw_under_identity_and_tilted_rolled_framing()
+     {
+        let ground = [(-80.0, -67.0), (25.0, -67.0), (25.0, 1.0), (-80.0, 1.0)];
+        for truth in [
+            Framing::default(),
+            Framing {
+                yaw: 0.0,
+                tilt: 0.28,
+                roll: -0.14,
+            },
+        ] {
+            let cal = Calibration::new(
+                vec![Lens::flat(4096, 2048)],
+                Cylinder {
+                    lon_min: -std::f64::consts::PI,
+                    lon_max: std::f64::consts::PI,
+                    v_min: -4.0,
+                    v_max: 4.0,
+                },
+                Framing::default(),
+            );
+            let rays = world_rect_to_rig_rays(ground, 2.0, truth);
+            let rig_pts = rays.map(|r| RigPoint::Ray([r.x, r.y, r.z]));
+            // Permute out of order (starting from near_left, the exact failure mode)
+            let canonical = cal
+                .canonicalize_field_corners([rig_pts[3], rig_pts[0], rig_pts[1], rig_pts[2]])
+                .unwrap();
+            assert_eq!(canonical, rig_pts);
+            let leveled =
+                level_framing_from_field_corners(&cal, &FieldCorners::new(canonical)).unwrap();
+            assert!(
+                leveled.framing.yaw.abs() < 1e-8,
+                "expected 0 yaw, got {} deg",
+                leveled.framing.yaw.to_degrees()
+            );
+            assert!((leveled.framing.tilt - truth.tilt).abs() < 1e-8);
+            assert!((leveled.framing.roll - truth.roll).abs() < 1e-8);
+        }
     }
 }

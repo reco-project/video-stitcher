@@ -1872,9 +1872,12 @@ mod tests {
             }
         }
 
-        let roi_on_camera = |camera: usize| FieldCorners {
-            corners: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
-                .map(|position| SourcePoint { camera, position }),
+        let roi_on_camera = |camera: usize| {
+            FieldCorners::new(
+                [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]].map(|position| {
+                    reco_core::projection::RigPoint::Source(SourcePoint { camera, position })
+                }),
+            )
         };
         let mut cal1 = cal();
         cal1.field_corners = Some(roi_on_camera(0));
